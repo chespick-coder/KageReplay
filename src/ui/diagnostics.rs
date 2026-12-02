@@ -22,7 +22,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, frame: &Frame<'_>) {
             app.remote.send(Outgoing::RefreshDevices);
         }
         if widgets::ghost_button(ui, glyph::FOLDER, "Журналы").clicked() {
-            shell::open_path(&util::local_data_dir().join("logs").display().to_string());
+            shell::open_path(&util::log_dir().display().to_string());
         }
         if widgets::ghost_button(ui, glyph::FOLDER, "Папка настроек").clicked() {
             shell::open_path(&util::app_data_dir().display().to_string());

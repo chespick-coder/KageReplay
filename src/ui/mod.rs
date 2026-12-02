@@ -5,9 +5,11 @@ mod diagnostics;
 mod remote;
 mod settings;
 mod player;
+mod cutter;
 mod theme;
 mod thumbs;
 mod updates;
+mod video_gl;
 mod widgets;
 
 use std::collections::HashMap;
@@ -94,12 +96,14 @@ pub struct App {
     title_styled: bool,
     pub mic_test: Option<settings::MicTest>,
     player: Option<player::PlayerView>,
+    cutter: Option<cutter::CutterView>,
     player_volume: f32,
     ui_request: Option<u64>,
     settle_layout: bool,
     update_prompt: Option<updates::Prompt>,
     update_armed: bool,
     update_manual: Option<u64>,
+    tune_job: Option<Receiver<Result<(crate::config::VideoSettings, String), String>>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -327,12 +331,14 @@ impl App {
             title_styled: false,
             mic_test: None,
             player: None,
+            cutter: None,
             player_volume: 0.8,
             ui_request: None,
             settle_layout: true,
             update_prompt: None,
             update_armed: true,
             update_manual: None,
+            tune_job: None,
         }
     }
 
@@ -342,6 +348,7 @@ impl App {
         if !changed {
             return;
         }
+        crate::util::set_log_dir(config.general.cache_dir().join("logs"));
         let clean = match (&self.draft, &self.base) {
             (Some(d), Some((b, _))) => d == b,
             _ => true,
@@ -384,6 +391,19 @@ impl App {
         self.flash(format!("Встроенный профиль не меняется, изменения сохранены в «{name}»"), false);
     }
 
+    fn revert_draft(&mut self) {
+        self.draft = self.base.as_ref().map(|(c, _)| c.clone());
+        self.rename = None;
+        self.clamp_editing();
+    }
+
+    fn clamp_editing(&mut self) {
+        let count = self.draft.as_ref().map(|d| d.profiles.len()).unwrap_or(0);
+        if self.editing >= count {
+            self.editing = self.draft.as_ref().map(|d| d.active_profile).filter(|&a| a < count).unwrap_or(0);
+        }
+    }
+
     fn dirty(&self) -> bool {
         match (&self.draft, &self.base) {
             (Some(d), Some((b, _))) => d != b,
@@ -400,6 +420,12 @@ impl App {
             return;
         }
         self.player = Some(player::PlayerView::new(ctx, playlist, index, self.player_volume));
+    }
+
+    pub fn open_cutter(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let Some(dir) = self.base.as_ref().map(|(c, _)| c.general.output_dir.join(crate::engine::cut::EXPORT_FOLDER)) else { return };
+        self.player = None;
+        self.cutter = Some(cutter::CutterView::new(ctx, path, dir, self.player_volume));
     }
 
     pub fn wants_levels(&self) {
@@ -489,7 +515,7 @@ impl App {
         self.meters.retain(|name, _| levels.iter().any(|(n, _)| n == name));
         if moving {
             let focused = ctx.input(|i| i.focused);
-            ctx.request_repaint_after(Duration::from_millis(if focused { 15 } else { 50 }));
+            ctx.request_repaint_after(Duration::from_millis(if focused { 33 } else { 100 }));
         }
     }
 
@@ -544,8 +570,8 @@ impl App {
             painter.circle_filled(p, star.size * (0.6 + star.depth * 0.6), Color32::from_rgba_unmultiplied(220, 228, 255, a));
         }
         let (minimized, focused) = ctx.input(|i| (i.viewport().minimized.unwrap_or(false), i.focused));
-        if !minimized {
-            ctx.request_repaint_after(Duration::from_millis(if focused { 33 } else { 100 }));
+        if !minimized && focused && self.player.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -631,7 +657,7 @@ impl App {
                             });
                             ui.add_space(18.0);
                             if widgets::button_sm(ui, widgets::Tone::Ghost, "", "Отменить", true).clicked() {
-                                self.draft = self.base.as_ref().map(|(c, _)| c.clone());
+                                self.revert_draft();
                             }
                             if widgets::button_sm(ui, widgets::Tone::Light, glyph::CHECK, "Применить", true).clicked() {
                                 if let Some(d) = self.draft.clone() {
@@ -757,6 +783,7 @@ impl eframe::App for App {
             self.title_styled = style_title_bar();
         }
         self.sync_config(config);
+        self.clamp_editing();
         updates::watch(self, ctx, status.as_ref());
         if let Some((id, page)) = status.as_ref().and_then(|s| s.ui_request.clone()) {
             if self.ui_request.is_some_and(|seen| seen != id) {
@@ -781,10 +808,16 @@ impl eframe::App for App {
         let meters = self.meters.clone();
         let frame = Frame { status: status.as_ref(), devices: devices.as_ref(), devices_loading, history: &history, connected, meters: &meters };
 
-        self.header(ctx, &frame);
+        let covered = self.player.as_ref().is_some_and(|p| p.covers_screen(ctx)) || self.cutter.as_ref().is_some_and(|c| c.covers_screen(ctx));
+        if !covered {
+            self.header(ctx, &frame);
+        }
 
         let bottom_pad = if self.dirty() { 120.0 } else { 48.0 };
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            if covered {
+                return;
+            }
             if !connected && status.is_none() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.36);
@@ -840,10 +873,86 @@ impl eframe::App for App {
                 self.player = None;
             }
         }
+        if let Some(view) = self.cutter.as_mut() {
+            if !view.show(ctx) {
+                if view.exported().is_some() {
+                    self.clips.show_exports();
+                }
+                self.cutter = None;
+            }
+        }
         updates::show_prompt(self, ctx);
         self.toast(ctx);
         if self.capture.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
+}
+
+#[cfg(feature = "selftest")]
+pub fn snapshot_player(clip: std::path::PathBuf, width: f32, height: f32, out: &std::path::Path, cutter: bool) -> anyhow::Result<()> {
+    use std::io::Write;
+    let ctx = egui::Context::default();
+    theme::install(&ctx, false);
+    let mut view = player::PlayerView::new(&ctx, vec![clip.clone()], 0, 0.8);
+    let mut cut_view = cutter::CutterView::new(&ctx, clip, std::env::temp_dir(), 0.8);
+    let started = std::time::Instant::now();
+    let mut font: Option<(usize, usize, Vec<u8>)> = None;
+    let mut output = None;
+    for _ in 0..if cutter { 150 } else { 60 } {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
+            time: Some(started.elapsed().as_secs_f64()),
+            ..Default::default()
+        };
+        let full = ctx.run(input, |ctx| {
+            if cutter {
+                cut_view.show(ctx);
+            } else {
+                view.show(ctx);
+            }
+        });
+        for (id, delta) in &full.textures_delta.set {
+            if *id == egui::TextureId::default() {
+                if let egui::ImageData::Font(image) = &delta.image {
+                    let pixels: Vec<u8> = image.srgba_pixels(None).flat_map(|c| c.to_array()).collect();
+                    match (&mut font, delta.pos) {
+                        (Some((w, _, data)), Some([x, y])) => {
+                            for row in 0..image.size[1] {
+                                let dst = ((y + row) * *w + x) * 4;
+                                let src = row * image.size[0] * 4;
+                                data[dst..dst + image.size[0] * 4].copy_from_slice(&pixels[src..src + image.size[0] * 4]);
+                            }
+                        }
+                        _ => font = Some((image.size[0], image.size[1], pixels)),
+                    }
+                }
+            }
+        }
+        output = Some(full);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let full = output.ok_or_else(|| anyhow::anyhow!("no frame"))?;
+    let primitives = ctx.tessellate(full.shapes, 1.0);
+    let mut file = std::io::BufWriter::new(std::fs::File::create(out)?);
+    let (fw, fh, data) = font.ok_or_else(|| anyhow::anyhow!("no font atlas"))?;
+    writeln!(file, "{width} {height} {fw} {fh}")?;
+    file.write_all(&data)?;
+    for primitive in primitives {
+        if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+            let font_texture = mesh.texture_id == egui::TextureId::default();
+            let c = primitive.clip_rect;
+            writeln!(file, "
+M {} {} {} {} {} {}", font_texture as u8, c.min.x, c.min.y, c.max.x, c.max.y, mesh.indices.len() / 3)?;
+            for tri in mesh.indices.chunks(3) {
+                for &i in tri {
+                    let v = mesh.vertices[i as usize];
+                    let [r, g, b, a] = v.color.to_array();
+                    write!(file, "{} {} {} {} {} {} {} {} ", v.pos.x, v.pos.y, v.uv.x, v.uv.y, r, g, b, a)?;
+                }
+                writeln!(file)?;
+            }
+        }
+    }
+    Ok(())
 }

@@ -7,7 +7,7 @@ use crate::ipc::{Command, DaemonStatus};
 use crate::update::{self, Download, DownloadStage, Release, CURRENT_VERSION};
 use crate::util;
 
-const PROMPT_WIDTH: f32 = 460.0;
+const PROMPT_WIDTH: f32 = 540.0;
 
 pub struct Prompt {
     release: Release,
@@ -113,7 +113,7 @@ pub fn show_prompt(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(14.0);
                 widgets::framed(ui, 14.0, theme::white(6), Some(theme::LINE), Margin::symmetric(16.0, 12.0), |ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height((screen.height() - 300.0).max(160.0)).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                         let text = if prompt.notes.is_empty() { "Описание к этой версии не добавлено." } else { prompt.notes.as_str() };
                         ui.add(egui::Label::new(RichText::new(text).size(14.0).color(theme::INK_2)).wrap());
                     });
@@ -145,17 +145,17 @@ pub fn show_prompt(app: &mut App, ctx: &egui::Context) {
             }
             ui.add_space(20.0);
             ui.horizontal(|ui| {
-                if widgets::button_sm(ui, Tone::Ghost, glyph::INFO, if prompt.notes_open { "Скрыть описание" } else { "Что нового" }, true).clicked() {
-                    action = Some(Action::ToggleNotes);
-                }
                 if widgets::button_sm(ui, Tone::Light, glyph::DOWNLOAD, if failed { "Повторить" } else { "Скачать и установить" }, !busy).clicked() {
                     action = Some(Action::Install);
+                }
+                if widgets::button_sm(ui, Tone::Ghost, glyph::INFO, if prompt.notes_open { "Скрыть описание" } else { "Что нового" }, true).clicked() {
+                    action = Some(Action::ToggleNotes);
                 }
                 if downloading {
                     if widgets::button_sm(ui, Tone::Ghost, "", "Отменить", true).clicked() {
                         action = Some(Action::Cancel);
                     }
-                } else if widgets::button_sm(ui, Tone::Ghost, "", "Напомнить позже", !busy).clicked() {
+                } else if widgets::button_sm(ui, Tone::Ghost, "", "Позже", !busy).clicked() {
                     action = Some(Action::Later);
                 }
             });

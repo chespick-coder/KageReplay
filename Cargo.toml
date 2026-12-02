@@ -1,6 +1,6 @@
 [package]
 name = "kage-replay"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Kage Replay - фоновая запись экрана и мгновенные повторы"
 build = "build.rs"
@@ -77,11 +77,11 @@ features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
+    "Wdk_Graphics_Direct3D",
 ]
 
 [build-dependencies]
 cc = "1.11.3"
-embed-resource = "3"
 
 [profile.release]
 opt-level = 3

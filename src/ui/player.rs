@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crossbeam_channel::Receiver;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, ColorImage, FontId, Id, Key, Pos2, Rect, Rounding, Sense, Stroke, TextureHandle, TextureOptions, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, ColorImage, FontId, Id, Key, Pos2, Rect, Rounding, Sense, TextureHandle, TextureOptions, Ui};
 use eframe::epaint::RectShape;
 
 use super::theme;
+use super::video_gl::{self, VideoSurface};
 use super::widgets::{self, glyph};
 use crate::daemon::shell;
 use crate::engine::playback::Playback;
@@ -17,7 +18,8 @@ pub struct PlayerView {
     playback: Option<Playback>,
     loading: Option<Receiver<Result<Playback, String>>>,
     error: Option<String>,
-    texture: Option<TextureHandle>,
+    surface: VideoSurface,
+    fallback: Option<TextureHandle>,
     volume: f32,
     muted: bool,
     fullscreen: bool,
@@ -45,7 +47,8 @@ impl PlayerView {
             playback: None,
             loading: None,
             error: None,
-            texture: None,
+            surface: VideoSurface::new(),
+            fallback: None,
             volume,
             muted: false,
             fullscreen: false,
@@ -60,6 +63,10 @@ impl PlayerView {
         view
     }
 
+    pub fn covers_screen(&self, ctx: &egui::Context) -> bool {
+        !self.closing && ctx.input(|i| i.time) - self.opened_at > widgets::dur(0.25) as f64
+    }
+
     pub fn volume(&self) -> f32 {
         self.volume
     }
@@ -70,13 +77,14 @@ impl PlayerView {
 
     fn load(&mut self, ctx: &egui::Context) {
         self.playback = None;
-        self.texture = None;
+        self.surface.clear();
+        self.fallback = None;
         self.error = None;
         let path = self.path().clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         let notify = ctx.clone();
         std::thread::spawn(move || {
-            let result = Playback::open(&path, 1920, 1080).map_err(|e| format!("{e:#}"));
+            let result = Playback::open(&path, 3840, 2160).map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
             notify.request_repaint();
         });
@@ -189,15 +197,15 @@ impl PlayerView {
             self.error = Some(err);
         }
         if let Some(frame) = p.take_frame() {
-            let pixels = frame.pixels.into_boxed_slice();
-            let count = pixels.len() / 4;
-            let raw = Box::into_raw(pixels) as *mut Color32;
-            let colors = unsafe { Vec::from_raw_parts(raw, count, count) };
-            let image = ColorImage { size: [frame.width, frame.height], pixels: colors };
-            match &mut self.texture {
-                Some(texture) if texture.size() == [frame.width, frame.height] => texture.set(image, TextureOptions::LINEAR),
-                _ => self.texture = Some(ctx.load_texture("kage-player", image, TextureOptions::LINEAR)),
+            if video_gl::failed() {
+                let (width, height, rgba) = frame.to_rgba(1920);
+                let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                match &mut self.fallback {
+                    Some(texture) if texture.size() == [width, height] => texture.set(image, TextureOptions::LINEAR),
+                    _ => self.fallback = Some(ctx.load_texture("kage-player", image, TextureOptions::LINEAR)),
+                }
             }
+            self.surface.push(frame);
         }
         if p.playing() {
             let wait = p.next_frame_in().unwrap_or(0.008).clamp(0.002, 0.016);
@@ -261,7 +269,10 @@ impl PlayerView {
         let video_height = (width * 9.0 / 16.0).min(screen.height() - 220.0).max(160.0);
         let video_width = (video_height * 16.0 / 9.0).min(width);
         let panel_height = video_height + 150.0;
-        let panel = Rect::from_center_size(screen.center(), vec2(video_width + 32.0, panel_height));
+        let video_height = video_height - 8.0;
+        let video_width = video_width * video_height / (video_height + 8.0);
+        let panel_width = (video_width + 32.0).max(560.0f32.min(screen.width() - 24.0));
+        let panel = Rect::from_center_size(screen.center(), vec2(panel_width, panel_height));
         let panel = widgets::snap(ui.painter(), panel);
         widgets::paint_box(ui.painter(), panel, 26.0, theme::PANEL, Some(theme::LINE_2));
         let top = Rect::from_min_size(panel.min + vec2(20.0, 14.0), vec2(panel.width() - 40.0, 48.0));
@@ -284,9 +295,9 @@ impl PlayerView {
         if widgets::icon_button(&mut buttons, glyph::FOLDER, "Показать в папке").clicked() {
             shell::reveal_file(&self.path().display().to_string());
         }
-        let video = Rect::from_min_size(pos2(panel.left() + 16.0, top.bottom() + 6.0), vec2(video_width, video_height));
+        let video = Rect::from_min_size(pos2(panel.center().x - video_width / 2.0, top.bottom() + 6.0), vec2(video_width, video_height));
         self.paint_video(ui, video, 18.0);
-        let controls = Rect::from_min_max(pos2(panel.left() + 20.0, video.bottom() + 12.0), pos2(panel.right() - 20.0, panel.bottom() - 12.0));
+        let controls = Rect::from_min_max(pos2(panel.left() + 28.0, video.bottom() + 8.0), pos2(panel.right() - 28.0, panel.bottom() - 20.0));
         self.controls(ui, controls, false);
     }
 
@@ -333,20 +344,26 @@ impl PlayerView {
         if radius > 0.0 {
             painter.rect_filled(rect, Rounding::same(radius), Color32::BLACK);
         }
-        if let Some(texture) = &self.texture {
-            let size = texture.size_vec2();
+        let has_frame = self.surface.size().is_some();
+        if let Some(size) = self.surface.size() {
             let scale = (rect.width() / size.x).min(rect.height() / size.y);
             let fitted = Rect::from_center_size(rect.center(), size * scale);
             let fitted = painter.round_rect_to_pixels(fitted);
-            let mut shape = RectShape::filled(fitted, Rounding::same(if (fitted.width() - rect.width()).abs() < 2.0 && (fitted.height() - rect.height()).abs() < 2.0 { radius } else { radius.min(6.0) }), Color32::WHITE);
-            shape.fill_texture_id = texture.id();
-            shape.uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            painter.add(shape);
+            let corner = if (fitted.width() - rect.width()).abs() < 2.0 && (fitted.height() - rect.height()).abs() < 2.0 { radius } else { radius.min(6.0) };
+            match &self.fallback {
+                Some(texture) => {
+                    let mut shape = RectShape::filled(fitted, Rounding::same(corner), Color32::WHITE);
+                    shape.fill_texture_id = texture.id();
+                    shape.uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    painter.add(shape);
+                }
+                None => self.surface.paint(painter, fitted, corner, ui.opacity()),
+            }
         }
         if let Some(err) = &self.error {
             painter.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, err, FontId::new(15.0, theme::medium()), theme::AMBER);
             painter.text(rect.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, "Попробуйте открыть файл во внешнем плеере", FontId::new(13.0, egui::FontFamily::Proportional), theme::INK_3);
-        } else if self.loading.is_some() || (self.playback.is_some() && self.texture.is_none()) {
+        } else if self.loading.is_some() || (self.playback.is_some() && !has_frame) {
             let t = ui.input(|i| i.time) as f32;
             for k in 0..3 {
                 let phase = ((t * 2.2 - k as f32 * 0.25).sin() * 0.5 + 0.5).clamp(0.2, 1.0);
@@ -355,7 +372,7 @@ impl PlayerView {
             widgets::animate_frame(ui.ctx());
         }
         if let Some(p) = &self.playback {
-            if !p.playing() && self.texture.is_some() && self.error.is_none() {
+            if !p.playing() && has_frame && self.error.is_none() {
                 painter.circle_filled(rect.center(), 34.0, Color32::from_rgba_unmultiplied(255, 255, 255, 230));
                 widgets::play_icon(painter, rect.center(), 22.0, theme::ON_LIGHT);
             }
@@ -368,23 +385,28 @@ impl PlayerView {
         }
     }
 
-    fn round_button(ui: &mut Ui, center: Pos2, radius: f32, glyph_code: &str, light: bool, id: Id, enabled: bool) -> bool {
+    pub(super) fn round_button(ui: &mut Ui, center: Pos2, radius: f32, glyph_code: &str, light: bool, id: Id, enabled: bool) -> bool {
         let rect = Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0));
         let response = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
         let press = widgets::tween_bool(ui.ctx(), id.with("press"), enabled && response.is_pointer_button_down_on(), 0.14);
-        let r = radius * (1.0 + 0.05 * press);
+        let hover = widgets::tween_bool(ui.ctx(), id.with("hover"), enabled && response.hovered(), 0.18);
+        let r = radius * (1.0 - 0.06 * press);
         let painter = ui.painter();
         let fade = if enabled { 1.0 } else { 0.35 };
-        if light {
+        let ink = if light {
             painter.circle_filled(center, r, widgets::alpha(theme::INK, fade));
+            widgets::alpha(theme::ON_LIGHT, fade)
         } else {
-            painter.circle(center, r, widgets::alpha(theme::white(14), fade), Stroke::new(widgets::hair(ui.ctx()), widgets::alpha(theme::LINE_2, fade)));
-        }
-        let ink = widgets::alpha(if light { theme::ON_LIGHT } else { theme::INK }, fade);
+            if hover > 0.01 {
+                painter.circle_filled(center, r, widgets::alpha(theme::white(22), hover));
+            }
+            widgets::alpha(widgets::lerp_color(theme::INK_2, theme::INK, hover), fade)
+        };
+        let glyph_size = if light { radius * 0.62 } else { radius * 0.6 };
         if glyph_code == glyph::PLAY {
-            widgets::play_icon(painter, center, radius * 0.72 * (1.0 + 0.05 * press), ink);
+            widgets::play_icon(painter, center, glyph_size * (1.0 - 0.06 * press), ink);
         } else {
-            painter.text(center, Align2::CENTER_CENTER, glyph_code, FontId::new(radius * 0.75 * (1.0 + 0.05 * press), theme::icons()), ink);
+            painter.text(center, Align2::CENTER_CENTER, glyph_code, FontId::new((glyph_size * 1.1 * (1.0 - 0.06 * press)).round(), theme::icons()), ink);
         }
         if enabled {
             response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -401,44 +423,69 @@ impl PlayerView {
         };
         let seek_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 18.0));
         self.seek_bar(ui, seek_rect, position, duration);
-        let row_y = rect.top() + 48.0;
-        let mut x = rect.left() + 18.0;
-        if Self::round_button(ui, pos2(x, row_y), 17.0, PREVIOUS, false, Id::new("kp_prev"), self.index > 0) {
+        let row_y = (seek_rect.bottom() + 28.0).round();
+        let small = 15.0;
+        let large = 17.0;
+        let gap = 10.0;
+        let time_font = FontId::new(12.5, theme::medium());
+        let full_time = format!("{} / {}", util::format_duration(position), util::format_duration(duration));
+        let short_time = util::format_duration(position);
+        let text_width = |text: &str| ui.painter().layout_no_wrap(text.to_string(), time_font.clone(), theme::INK_2).size().x;
+        let left_width = small * 4.0 + large * 2.0 + gap * 2.0 + 16.0;
+        let right_fixed = small * 4.0 + 24.0 + 16.0;
+        let slider_width = 80.0;
+        let combo_min = 100.0;
+        let longest_track = tracks.iter().map(|t| ui.painter().layout_no_wrap(t.clone(), time_font.clone(), theme::INK).size().x).fold(0.0f32, f32::max);
+        let combo_max = (longest_track + 48.0).clamp(combo_min, 190.0).round();
+        let mut spare = rect.width() - left_width - right_fixed - text_width(&full_time);
+        let mut time = full_time;
+        if spare < 0.0 {
+            spare += text_width(&time) - text_width(&short_time);
+            time = short_time;
+        }
+        let show_slider = spare >= slider_width + 10.0 + if tracks.len() > 1 { combo_min + 6.0 } else { 0.0 } || (tracks.len() <= 1 && spare >= slider_width + 10.0);
+        if show_slider {
+            spare -= slider_width + 10.0;
+        }
+        let combo_width = if tracks.len() > 1 { (spare - 6.0).min(combo_max) } else { 0.0 };
+        let mut x = rect.left() + small;
+        if Self::round_button(ui, pos2(x, row_y), small, PREVIOUS, false, Id::new("kp_prev"), self.index > 0) {
             self.step(&ctx, -1);
         }
-        x += 46.0;
-        if Self::round_button(ui, pos2(x, row_y), 22.0, if playing { PAUSE } else { glyph::PLAY }, true, Id::new("kp_play"), self.playback.is_some()) {
+        x += small + gap + large;
+        if Self::round_button(ui, pos2(x, row_y), large, if playing { PAUSE } else { glyph::PLAY }, true, Id::new("kp_play"), self.playback.is_some()) {
             if let Some(p) = &self.playback {
                 p.toggle();
             }
         }
-        x += 46.0;
-        if Self::round_button(ui, pos2(x, row_y), 17.0, SKIP, false, Id::new("kp_next"), self.index + 1 < self.playlist.len()) {
+        x += large + gap + small;
+        if Self::round_button(ui, pos2(x, row_y), small, SKIP, false, Id::new("kp_next"), self.index + 1 < self.playlist.len()) {
             self.step(&ctx, 1);
         }
-        x += 32.0;
-        let time = format!("{} / {}", util::format_duration(position), util::format_duration(duration));
-        ui.painter().text(pos2(x, row_y), Align2::LEFT_CENTER, time, FontId::new(13.5, theme::medium()), theme::INK_2);
-        let mut right = rect.right() - 18.0;
-        if Self::round_button(ui, pos2(right, row_y), 17.0, if self.fullscreen { EXIT_FULL } else { FULL }, false, Id::new("kp_full"), true) {
+        x += small + 16.0;
+        ui.painter().text(pos2(x, row_y), Align2::LEFT_CENTER, time, time_font, theme::INK_2);
+        let mut right = rect.right() - small;
+        if Self::round_button(ui, pos2(right, row_y), small, if self.fullscreen { EXIT_FULL } else { FULL }, false, Id::new("kp_full"), true) {
             self.toggle_fullscreen(&ctx);
         }
-        right -= 26.0;
-        let slider = Rect::from_min_max(pos2(right - 96.0, row_y - 10.0), pos2(right, row_y + 10.0));
-        self.volume_slider(ui, slider);
-        right -= 96.0 + 22.0;
-        if Self::round_button(ui, pos2(right, row_y), 15.0, if self.muted || self.volume <= 0.001 { MUTED } else { VOLUME }, false, Id::new("kp_mute"), true) {
+        right -= small + 24.0;
+        if show_slider {
+            let slider = Rect::from_min_max(pos2(right - slider_width, row_y - 10.0), pos2(right, row_y + 10.0));
+            self.volume_slider(ui, slider);
+            right -= slider_width + 4.0;
+        }
+        right -= small;
+        if Self::round_button(ui, pos2(right, row_y), small, if self.muted || self.volume <= 0.001 { MUTED } else { VOLUME }, false, Id::new("kp_mute"), true) {
             self.muted = !self.muted;
             self.apply_volume();
         }
-        right -= 24.0;
-        if tracks.len() > 1 {
-            let width = 210.0;
-            let area = Rect::from_min_max(pos2(right - width, row_y - 18.0), pos2(right, row_y + 18.0));
+        right -= small + 6.0;
+        if combo_width >= combo_min {
+            let area = Rect::from_min_max(pos2(right - combo_width, row_y - 14.0), pos2(right, row_y + 14.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
             let mut chosen = track;
             let options: Vec<(usize, String)> = tracks.iter().enumerate().map(|(i, n)| (i, n.clone())).collect();
-            if widgets::combo(&mut child, "kp_track", &mut chosen, &options, width) {
+            if widgets::combo_sized(&mut child, "kp_track", &mut chosen, &options, combo_width, 28.0, 12.5) {
                 self.pending_track = Some(chosen);
             }
         }

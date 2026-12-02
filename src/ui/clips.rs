@@ -21,6 +21,7 @@ pub enum Filter {
     Recordings,
     Screenshots,
     Favorites,
+    Exports,
     Backup,
 }
 
@@ -36,6 +37,7 @@ pub struct ClipItem {
     pub screenshot: bool,
     pub recording: bool,
     pub backup: bool,
+    pub export: bool,
 }
 
 pub struct ClipsState {
@@ -101,6 +103,14 @@ impl Favorites {
         if self.paths.remove(&Self::key(path)) {
             self.save();
         }
+    }
+}
+
+impl ClipsState {
+    pub fn show_exports(&mut self) {
+        self.filter = Filter::Exports;
+        self.shown = PAGE_SIZE;
+        self.last_scan = None;
     }
 }
 
@@ -219,6 +229,7 @@ pub fn probe_duration(path: &Path) -> Option<f64> {
 
 fn scan(dir: PathBuf) -> Vec<ClipItem> {
     let backup_dir = dir.join(crate::config::BACKUP_FOLDER);
+    let export_dir = dir.join(crate::engine::cut::EXPORT_FOLDER);
     let mut items = Vec::new();
     let mut stack = vec![(dir.clone(), 0)];
     while let Some((current, depth)) = stack.pop() {
@@ -238,7 +249,8 @@ fn scan(dir: PathBuf) -> Vec<ClipItem> {
                 continue;
             }
             let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            if !has_stamp(&name) || (ext != "png" && !written_by_kage(&path)) {
+            let export = path.starts_with(&export_dir);
+            if (!has_stamp(&name) && !export) || (ext != "png" && !written_by_kage(&path)) {
                 continue;
             }
             let folder = path
@@ -255,7 +267,8 @@ fn scan(dir: PathBuf) -> Vec<ClipItem> {
                     "mkv" => crate::engine::mkv::probe_duration(&path),
                     _ => probe_duration(&path),
                 },
-                recording: name.starts_with("Запись"),
+                recording: !export && name.starts_with("Запись"),
+                export,
                 backup: path.starts_with(&backup_dir),
                 stamp: util::local_stamp(modified),
                 path,
@@ -326,30 +339,42 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if state.loading {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
+    let options = [
+        (Filter::All, "Все".to_string()),
+        (Filter::Replays, "Повторы".to_string()),
+        (Filter::Recordings, "Записи".to_string()),
+        (Filter::Screenshots, "Скриншоты".to_string()),
+        (Filter::Favorites, "Избранное".to_string()),
+        (Filter::Exports, "Экспорт".to_string()),
+        (Filter::Backup, "Запаска".to_string()),
+    ];
+    let wide = ui.available_width() >= 960.0;
+    let mut open_folder = false;
     ui.horizontal(|ui| {
-        let options = [
-            (Filter::All, "Все".to_string()),
-            (Filter::Replays, "Повторы".to_string()),
-            (Filter::Recordings, "Записи".to_string()),
-            (Filter::Screenshots, "Скриншоты".to_string()),
-            (Filter::Favorites, "Избранное".to_string()),
-            (Filter::Backup, "Запаска".to_string()),
-        ];
         if widgets::segmented(ui, "clip_filter", &mut state.filter, &options, widgets::SegStyle::Solid) {
             state.shown = PAGE_SIZE;
         }
-        ui.add_space(8.0);
-        widgets::text_field(ui, egui::TextEdit::singleline(&mut state.search).hint_text("Поиск по названию или игре").desired_width(230.0).margin(vec2(14.0, 9.0)));
+        if wide {
+            ui.add_space(8.0);
+            widgets::text_field(ui, egui::TextEdit::singleline(&mut state.search).hint_text("Поиск по названию или игре").desired_width(230.0).margin(vec2(14.0, 9.0)));
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::ghost_button(ui, glyph::FOLDER, "Открыть папку").clicked() {
-                let _ = std::fs::create_dir_all(&dir);
-                shell::open_path(&dir.display().to_string());
-            }
+            let clicked = if wide { widgets::ghost_button(ui, glyph::FOLDER, "Открыть папку").clicked() } else { widgets::icon_button(ui, glyph::FOLDER, "Открыть папку").clicked() };
+            open_folder |= clicked;
             if state.loading {
                 ui.spinner();
             }
         });
     });
+    if !wide {
+        ui.add_space(10.0);
+        let width = (ui.available_width() - 28.0).clamp(160.0, 420.0);
+        widgets::text_field(ui, egui::TextEdit::singleline(&mut state.search).hint_text("Поиск по названию или игре").desired_width(width).margin(vec2(14.0, 9.0)));
+    }
+    if open_folder {
+        let _ = std::fs::create_dir_all(&dir);
+        shell::open_path(&dir.display().to_string());
+    }
     ui.add_space(14.0);
     let query = state.search.to_lowercase();
     let filtered: Vec<ClipItem> = state
@@ -357,10 +382,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .iter()
         .filter(|c| match state.filter {
             Filter::All => !c.backup,
-            Filter::Replays => !c.backup && !c.screenshot && !c.recording,
+            Filter::Replays => !c.backup && !c.screenshot && !c.recording && !c.export,
             Filter::Recordings => !c.backup && c.recording,
             Filter::Screenshots => !c.backup && c.screenshot,
             Filter::Favorites => state.favorites.contains(&c.path),
+            Filter::Exports => c.export,
             Filter::Backup => c.backup,
         })
         .filter(|c| query.is_empty() || c.name.to_lowercase().contains(&query) || c.folder.to_lowercase().contains(&query))
@@ -396,7 +422,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let width = ui.available_width();
     let gap = 16.0;
-    let columns = ((width + gap) / (250.0 + gap)).floor().clamp(2.0, 4.0) as usize;
+    let columns = ((width + gap) / (250.0 + gap)).floor().clamp(1.0, 4.0) as usize;
     let tile_width = (width - gap * (columns as f32 - 1.0)) / columns as f32;
     let visible: Vec<&ClipItem> = filtered.iter().take(state.shown).collect();
     let mut keep = HashSet::new();
@@ -404,6 +430,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let mut open = None;
     let mut reveal = None;
     let mut star = None;
+    let mut trim = None;
     let mut confirm = state.confirm_delete.clone();
     for row in visible.chunks(columns) {
         ui.horizontal_top(|ui| {
@@ -415,6 +442,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 match tile(ui, clip, texture.as_ref(), tile_width, confirm.as_ref() == Some(&clip.path), favorite) {
                     TileAction::Open => open = Some(clip.path.clone()),
                     TileAction::Star => star = Some(clip.path.clone()),
+                    TileAction::Trim => trim = Some(clip.path.clone()),
                     TileAction::Reveal => reveal = Some(clip.path.clone()),
                     TileAction::AskDelete => confirm = Some(clip.path.clone()),
                     TileAction::CancelDelete => confirm = None,
@@ -450,6 +478,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             app.open_player(&ctx, playlist, index);
         }
     }
+    if let Some(path) = trim {
+        let ctx = ui.ctx().clone();
+        app.open_cutter(&ctx, path);
+    }
     if let Some(path) = reveal {
         shell::reveal_file(&path.display().to_string());
     }
@@ -472,6 +504,7 @@ enum TileAction {
     None,
     Open,
     Star,
+    Trim,
     Reveal,
     AskDelete,
     CancelDelete,
@@ -587,7 +620,7 @@ fn tile(ui: &mut egui::Ui, clip: &ClipItem, texture: Option<&egui::TextureHandle
     let kind = if clip.screenshot {
         "Скриншот".to_string()
     } else {
-        let label = if clip.recording { "Запись" } else { "Повтор" };
+        let label = if clip.export { "Экспорт" } else if clip.recording { "Запись" } else { "Повтор" };
         match clip.duration {
             Some(d) => format!("{label} · {}", util::format_duration(d)),
             None => label.to_string(),
@@ -613,6 +646,9 @@ fn tile(ui: &mut egui::Ui, clip: &ClipItem, texture: Option<&egui::TextureHandle
         let folder_rect = delete_rect.translate(vec2(-38.0, 0.0));
         if overlay_button(ui, folder_rect, id.with("reveal"), glyph::FOLDER, "Показать в папке", hover, false) {
             action = TileAction::Reveal;
+        }
+        if !clip.screenshot && overlay_button(ui, folder_rect.translate(vec2(-38.0, 0.0)), id.with("trim"), glyph::CUT, "Обрезать", hover, false) {
+            action = TileAction::Trim;
         }
         if overlay_button(ui, delete_rect, id.with("delete"), glyph::DELETE, "Удалить", hover, true) {
             action = TileAction::AskDelete;

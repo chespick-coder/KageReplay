@@ -28,7 +28,7 @@ impl Thumbs {
                     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 }
                 while let Ok(path) = request_rx.recv() {
-                    let image = load(&path);
+                    let image = load(&path).or_else(|| decode(&path));
                     if result_tx.send((path, image)).is_err() {
                         return;
                     }
@@ -61,6 +61,15 @@ impl Thumbs {
     pub fn retain(&mut self, keep: &HashSet<PathBuf>) {
         self.textures.retain(|p, _| keep.contains(p));
     }
+}
+
+fn decode(path: &Path) -> Option<ColorImage> {
+    let is_video = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["mp4", "mkv", "mov"].iter().any(|v| e.eq_ignore_ascii_case(v)));
+    if !is_video {
+        return None;
+    }
+    let (width, height, rgba) = crate::engine::playback::thumbnail(path, 384)?;
+    Some(ColorImage::from_rgba_unmultiplied([width, height], &rgba))
 }
 
 fn load(path: &Path) -> Option<ColorImage> {

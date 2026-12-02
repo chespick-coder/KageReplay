@@ -86,6 +86,7 @@ pub enum Request {
     SetConfig(Box<AppConfig>),
     Devices,
     Command(Command),
+    Tune(Box<crate::config::VideoSettings>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,6 +95,7 @@ pub enum Response {
     Levels(Vec<(String, f32)>),
     Config(Box<AppConfig>, u64),
     Devices(Box<DeviceList>),
+    Tuned(Box<crate::config::VideoSettings>, String),
     Ok,
     Error(String),
 }

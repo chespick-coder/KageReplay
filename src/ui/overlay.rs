@@ -36,6 +36,7 @@ struct Overlay {
     closing: Option<f64>,
     busy: bool,
     meters: [f32; 2],
+    topmost_at: f64,
 }
 
 pub fn close_existing() -> bool {
@@ -94,8 +95,35 @@ fn place_window(rect: RECT, scale: f32) -> Option<(isize, i32, i32)> {
         let height = rect.bottom - rect.top;
         set_reveal(hwnd.0 as isize, width, height, 1);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), rect.left, rect.top, width, height, SWP_SHOWWINDOW);
-        let _ = SetForegroundWindow(hwnd);
+        take_focus(hwnd);
         Some((hwnd.0 as isize, width, height))
+    }
+}
+
+fn take_focus(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let foreground = GetForegroundWindow();
+        let other = GetWindowThreadProcessId(foreground, None);
+        let current = GetCurrentThreadId();
+        let attached = other != 0 && other != current && AttachThreadInput(current, other, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+        if attached {
+            let _ = AttachThreadInput(current, other, false);
+        }
+    }
+}
+
+fn keep_on_top(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let _ = SetWindowPos(HWND(hwnd as *mut _), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
 
@@ -184,6 +212,7 @@ pub fn run() {
             closing: None,
             busy: false,
             meters: [0.0; 2],
+            topmost_at: 0.0,
         }))
     }));
     if let Err(err) = result {
@@ -345,6 +374,12 @@ impl eframe::App for Overlay {
             }
             self.opened_at = now;
             ctx.request_repaint();
+        }
+        if let Some((hwnd, _, _)) = self.window {
+            if now - self.topmost_at > 0.25 {
+                self.topmost_at = now;
+                keep_on_top(hwnd);
+            }
         }
         let focused = ctx.input(|i| i.focused);
         if focused {

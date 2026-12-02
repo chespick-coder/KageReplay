@@ -283,12 +283,23 @@ fn health(v: &VideoRates) -> (&'static str, egui::Color32, String) {
         );
     }
     if v.output_fps > 0.0 && v.unique_fps < target * 0.95 && v.duplicate_fps > 0.5 {
+        if v.present_fps > target * 1.15 {
+            return (
+                glyph::WARNING,
+                theme::AMBER,
+                format!(
+                    "Экран обновляется {:.0} раз/с, а в запись попало {:.0} разных кадров из {:.0}. Захват не успевает забирать кадры: обычно так бывает, когда видеокарта загружена на 100%. Ограничьте FPS в игре чуть ниже максимума.",
+                    v.present_fps, v.unique_fps, target
+                ),
+            );
+        }
+        let screen = if v.present_fps > 0.0 { v.present_fps } else { v.unique_fps };
         return (
             glyph::INFO,
             theme::ACCENT,
             format!(
-                "Экран обновлялся {:.0} раз/с, меньше цели {:.0}. Видео всё равно идёт ровно {:.0} к/с, недостающие кадры повторяются: так и должно быть на статичном экране или в игре с низким FPS.",
-                v.unique_fps, target, target
+                "Игра или экран выдают {:.0} к/с, меньше цели {:.0}. Kage записывает каждый новый кадр, а недостающие повторяет, поэтому видео идёт ровно {:.0} к/с.",
+                screen, target, target
             ),
         );
     }

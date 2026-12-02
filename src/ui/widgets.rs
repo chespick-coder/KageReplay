@@ -38,6 +38,7 @@ pub mod glyph {
     pub const FILTER: &str = "\u{E9E9}";
     pub const BROOM: &str = "\u{EA99}";
     pub const DOWNLOAD: &str = "\u{E896}";
+    pub const CUT: &str = "\u{E8C6}";
 }
 
 pub fn animate_frame(ctx: &egui::Context) {
@@ -500,7 +501,7 @@ pub fn paint_status_dot(ui: &Ui, center: Pos2, color: Color32, live: bool) {
         let scale = 0.8 + t * if theme::reduced_motion() { 0.7 } else { 1.2 };
         let fade = (1.0 - t) * 0.8;
         painter.circle_stroke(center, 5.0 * scale + 1.0, Stroke::new(1.5_f32, alpha(color, fade)));
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
     painter.circle_filled(center, 4.5, color);
 }
@@ -638,9 +639,13 @@ struct PopupState {
 }
 
 pub fn combo<T: PartialEq + Clone>(ui: &mut Ui, id: &str, value: &mut T, options: &[(T, String)], width: f32) -> bool {
+    combo_sized(ui, id, value, options, width, 36.0, 14.0)
+}
+
+pub fn combo_sized<T: PartialEq + Clone>(ui: &mut Ui, id: &str, value: &mut T, options: &[(T, String)], width: f32, height: f32, text_size: f32) -> bool {
     let popup_id = ui.make_persistent_id(("kage_combo", id));
     let current = options.iter().find(|(v, _)| v == value).map(|(_, l)| l.clone()).unwrap_or_else(|| "-".into());
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let now = ui.input(|i| i.time);
     let mut state = ui.data(|d| d.get_temp::<PopupState>(popup_id)).unwrap_or(PopupState { open: false, opened_at: 0.0 });
@@ -650,13 +655,14 @@ pub fn combo<T: PartialEq + Clone>(ui: &mut Ui, id: &str, value: &mut T, options
     }
     let painter = ui.painter();
     let stroke = if state.open || response.hovered() { theme::LINE_3 } else { LINE_2 };
-    paint_box(painter, rect, 12.0, Color32::from_rgb(12, 12, 12), Some(stroke));
+    paint_box(painter, rect, (height / 3.0).round(), Color32::from_rgb(12, 12, 12), Some(stroke));
     let r = snap(painter, rect);
-    let text_rect = Rect::from_min_max(pos2(r.left() + 14.0, r.top()), pos2(r.right() - 34.0, r.bottom()));
-    let galley = painter.layout_no_wrap(current, FontId::new(14.0, theme::medium()), INK);
+    let inset = (height * 0.39).round();
+    let text_rect = Rect::from_min_max(pos2(r.left() + inset, r.top()), pos2(r.right() - inset - 20.0, r.bottom()));
+    let galley = painter.layout_no_wrap(current, FontId::new(text_size, theme::medium()), INK);
     painter.with_clip_rect(text_rect).galley(painter.round_pos_to_pixels(pos2(text_rect.left(), r.center().y - galley.size().y / 2.0)), galley, INK);
     let turn = tween_bool(ui.ctx(), popup_id.with("turn"), state.open, 0.2);
-    let chevron_center = pos2(r.right() - 18.0, r.center().y);
+    let chevron_center = pos2(r.right() - inset - 4.0, r.center().y);
     let a = turn * std::f32::consts::PI;
     let points: Vec<Pos2> = [vec2(-4.0, -2.0), vec2(0.0, 2.0), vec2(4.0, -2.0)]
         .iter()

@@ -519,10 +519,11 @@ pub enum HotkeyAction {
     Screenshot,
     NextProfile,
     Overlay,
+    StatsHud,
 }
 
 impl HotkeyAction {
-    pub const ALL: [HotkeyAction; 7] = [
+    pub const ALL: [HotkeyAction; 8] = [
         HotkeyAction::SaveReplay,
         HotkeyAction::SaveShortReplay,
         HotkeyAction::ToggleRecording,
@@ -530,6 +531,7 @@ impl HotkeyAction {
         HotkeyAction::Screenshot,
         HotkeyAction::NextProfile,
         HotkeyAction::Overlay,
+        HotkeyAction::StatsHud,
     ];
 
     pub fn label(self) -> &'static str {
@@ -541,6 +543,7 @@ impl HotkeyAction {
             HotkeyAction::Screenshot => "Скриншот",
             HotkeyAction::NextProfile => "Следующий профиль",
             HotkeyAction::Overlay => "Открыть оверлей",
+            HotkeyAction::StatsHud => "Показать FPS, CPU, GPU и RAM",
         }
     }
 
@@ -553,6 +556,7 @@ impl HotkeyAction {
             HotkeyAction::Screenshot => 5,
             HotkeyAction::NextProfile => 6,
             HotkeyAction::Overlay => 7,
+            HotkeyAction::StatsHud => 8,
         }
     }
 
@@ -578,6 +582,7 @@ impl Default for HotkeySettings {
                 (HotkeyAction::Screenshot, Hotkey::alt(0x7A)),
                 (HotkeyAction::NextProfile, Hotkey::default()),
                 (HotkeyAction::Overlay, Hotkey::alt(0x5A)),
+                (HotkeyAction::StatsHud, Hotkey::alt(0x52)),
             ],
         }
     }
@@ -852,7 +857,9 @@ impl AppConfig {
         let defaults = HotkeySettings::default();
         for action in HotkeyAction::ALL {
             if !self.hotkeys.bindings.iter().any(|(a, _)| *a == action) {
-                self.hotkeys.bindings.push((action, defaults.get(action)));
+                let hotkey = defaults.get(action);
+                let taken = hotkey.is_set() && self.hotkeys.bindings.iter().any(|(_, h)| *h == hotkey);
+                self.hotkeys.bindings.push((action, if taken { Hotkey::default() } else { hotkey }));
             }
         }
         if self.version < 2 {

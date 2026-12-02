@@ -108,19 +108,79 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     norm(a) == norm(b)
 }
 
-static LOGGER: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+struct Logger {
+    tag: String,
+    dir: PathBuf,
+    file: Option<File>,
+}
 
-pub fn init_logging(tag: &str) {
-    let dir = local_data_dir().join("logs");
-    let _ = std::fs::create_dir_all(&dir);
+static LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
+
+fn configured_log_dir() -> PathBuf {
+    crate::config::AppConfig::load().general.cache_dir().join("logs")
+}
+
+fn open_log(dir: &std::path::Path, tag: &str) -> Option<File> {
+    let _ = std::fs::create_dir_all(dir);
     let path = dir.join(format!("{tag}.log"));
     if let Ok(meta) = std::fs::metadata(&path) {
         if meta.len() > 4 * 1024 * 1024 {
             let _ = std::fs::rename(&path, dir.join(format!("{tag}.old.log")));
         }
     }
-    let file = OpenOptions::new().create(true).append(true).open(path).ok();
-    let _ = LOGGER.set(Mutex::new(file));
+    OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
+fn move_logs(from: &std::path::Path, to: &std::path::Path) {
+    if same_dir(from, to) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(from) else { return };
+    let _ = std::fs::create_dir_all(to);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("log")) {
+            continue;
+        }
+        let Some(name) = path.file_name() else { continue };
+        let target = to.join(name);
+        if target.exists() {
+            if let (Ok(old), Ok(mut new)) = (std::fs::read(&path), OpenOptions::new().append(true).open(&target)) {
+                let _ = new.write_all(&old);
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if std::fs::rename(&path, &target).is_err() && std::fs::copy(&path, &target).is_ok() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+pub fn log_dir() -> PathBuf {
+    LOGGER.get().map(|l| l.lock().dir.clone()).unwrap_or_else(configured_log_dir)
+}
+
+pub fn init_logging(tag: &str) {
+    let dir = configured_log_dir();
+    let legacy = local_data_dir().join("logs");
+    if !same_dir(&legacy, &dir) && legacy.join(format!("{tag}.log")).exists() {
+        let _ = std::fs::create_dir_all(&dir);
+        for name in [format!("{tag}.log"), format!("{tag}.old.log")] {
+            let from = legacy.join(&name);
+            if from.exists() {
+                let target = dir.join(&name);
+                if target.exists() {
+                    if let (Ok(old), Ok(mut new)) = (std::fs::read(&from), OpenOptions::new().append(true).open(&target)) {
+                        let _ = new.write_all(&old);
+                        let _ = std::fs::remove_file(&from);
+                    }
+                } else if std::fs::rename(&from, &target).is_err() && std::fs::copy(&from, &target).is_ok() {
+                    let _ = std::fs::remove_file(&from);
+                }
+            }
+        }
+    }
+    let file = open_log(&dir, tag);
+    let _ = LOGGER.set(Mutex::new(Logger { tag: tag.to_string(), dir, file }));
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log_line("PANIC", &format!("{info}"));
@@ -128,11 +188,23 @@ pub fn init_logging(tag: &str) {
     }));
 }
 
+pub fn set_log_dir(dir: PathBuf) {
+    let Some(lock) = LOGGER.get() else { return };
+    let mut logger = lock.lock();
+    if same_dir(&logger.dir, &dir) {
+        return;
+    }
+    logger.file = None;
+    move_logs(&logger.dir, &dir);
+    logger.file = open_log(&dir, &logger.tag);
+    logger.dir = dir;
+}
+
 pub fn log_line(level: &str, message: &str) {
     let stamp = timestamp_string();
     let line = format!("[{stamp}] {level} {message}\n");
     if let Some(lock) = LOGGER.get() {
-        if let Some(file) = lock.lock().as_mut() {
+        if let Some(file) = lock.lock().file.as_mut() {
             let _ = file.write_all(line.as_bytes());
             let _ = file.flush();
         }

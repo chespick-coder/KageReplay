@@ -52,28 +52,21 @@ fn estimate_mb_per_minute(video: &VideoSettings, audio: &AudioSettings) -> f64 {
     (kbps + audio_kbps) * 60.0 / 8.0 / 1024.0
 }
 
-fn auto_tune(video: &mut VideoSettings, frame: &Frame<'_>) {
-    let monitor = frame.devices.and_then(|d| d.monitors.iter().find(|m| m.primary).or(d.monitors.first()).cloned());
-    let (w, h, hz) = monitor.map(|m| (m.width, m.height, m.refresh_hz())).unwrap_or((1920, 1080, 60.0));
-    let hevc = codec_available(frame, Codec::Hevc).unwrap_or(false);
-    let pixels = w as f64 * h as f64;
-    let fps = if hz >= 100.0 && pixels <= 2_100_000.0 { 120.0f64.min(hz.round()) } else { 60.0f64.min(hz.round()) };
-    video.fps = FpsMode::Fixed(fps as u32);
-    video.resolution = if h > 1440 { ResolutionMode::Height(1440) } else { ResolutionMode::Native };
-    let out_pixels = match video.resolution {
-        ResolutionMode::Height(t) => pixels * (t as f64 / h as f64).powi(2),
-        _ => pixels,
-    };
-    video.codec = if hevc { Codec::Hevc } else { Codec::H264 };
-    let bpp = if hevc { 0.075 } else { 0.11 };
-    let kbps = (out_pixels * fps * bpp / 1000.0).round().clamp(8_000.0, 120_000.0) as u32;
-    video.rate_control = RateControl::Vbr;
-    video.bitrate_kbps = kbps / 1000 * 1000;
-    video.max_bitrate_kbps = (video.bitrate_kbps as f64 * 1.5) as u32;
-    video.keyframe_interval_sec = 1.0;
-    video.speed_quality = 50;
-    video.encoder = EncoderPreference::Auto;
-    video.backend = CaptureBackend::Auto;
+fn start_tune(video: VideoSettings, ctx: egui::Context) -> crossbeam_channel::Receiver<Result<(VideoSettings, String), String>> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        let result = crate::ipc::Client::connect(std::time::Duration::from_secs(2))
+            .map_err(|e| e.to_string())
+            .and_then(|mut client| client.request(&crate::ipc::Request::Tune(Box::new(video))).map_err(|e| e.to_string()))
+            .and_then(|response| match response {
+                crate::ipc::Response::Tuned(video, report) => Ok((*video, report)),
+                crate::ipc::Response::Error(err) => Err(err),
+                _ => Err("служба ответила неожиданно".to_string()),
+            });
+        let _ = tx.send(result);
+        ctx.request_repaint();
+    });
+    rx
 }
 
 pub fn video(app: &mut App, ui: &mut egui::Ui, frame: &Frame<'_>) {
@@ -82,8 +75,34 @@ pub fn video(app: &mut App, ui: &mut egui::Ui, frame: &Frame<'_>) {
     let devices = frame.devices.cloned();
     let mut refresh = false;
     let mut flash: Option<(String, bool)> = None;
+    let tuned = app.tune_job.as_ref().and_then(|rx| rx.try_recv().ok());
+    if tuned.is_some() {
+        app.tune_job = None;
+    }
+    let tuning = app.tune_job.is_some();
+    if tuning {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    let mut start_tuning = None;
     {
         let Some(profile) = profile(app) else { return };
+        match tuned {
+            Some(Ok((video, report))) => {
+                let v = &mut profile.video;
+                v.codec = video.codec;
+                v.encoder = video.encoder;
+                v.fps = video.fps;
+                v.resolution = video.resolution;
+                v.rate_control = video.rate_control;
+                v.bitrate_kbps = video.bitrate_kbps;
+                v.max_bitrate_kbps = video.max_bitrate_kbps;
+                v.speed_quality = video.speed_quality;
+                v.keyframe_interval_sec = video.keyframe_interval_sec;
+                flash = Some((format!("Подобрано: {report}"), false));
+            }
+            Some(Err(err)) => flash = Some((format!("Не удалось подобрать: {err}"), true)),
+            None => {}
+        }
         let audio_settings = profile.audio.clone();
         let buffer_sec = profile.replay.duration_sec as f64;
         let backup = &mut profile.recording.mp4_backup;
@@ -166,11 +185,11 @@ pub fn video(app: &mut App, ui: &mut egui::Ui, frame: &Frame<'_>) {
 
         widgets::card(ui, |ui| {
             widgets::section_with_action(ui, "Кодирование", "NVIDIA NVENC напрямую, AMD AMF и Intel Quick Sync через Media Foundation - без копирования кадров в память", |ui| {
-                if widgets::ghost_button(ui, glyph::BOLT, "Подобрать автоматически").clicked() {
-                    let no_meters = std::collections::HashMap::new();
-                    let fake = Frame { status: None, devices: devices.as_ref(), devices_loading: false, history: &[], connected: true, meters: &no_meters };
-                    auto_tune(v, &fake);
-                    flash = Some(("Параметры подобраны под ваш монитор и видеокарту".into(), false));
+                if tuning {
+                    ui.spinner();
+                    ui.label(widgets::faint("Проверяем кодировщик, до 20 секунд…"));
+                } else if widgets::ghost_button(ui, glyph::BOLT, "Подобрать автоматически").on_hover_text("Короткий тест кодировщика: сначала ровные кадры без пропусков, затем максимум качества").clicked() {
+                    start_tuning = Some(v.clone());
                 }
             });
             let codec_options: Vec<(Codec, String)> = Codec::ALL
@@ -362,6 +381,9 @@ pub fn video(app: &mut App, ui: &mut egui::Ui, frame: &Frame<'_>) {
         });
     }
 
+    if let Some(video) = start_tuning {
+        app.tune_job = Some(start_tune(video, ui.ctx().clone()));
+    }
     if refresh {
         app.remote.send(Outgoing::RefreshDevices);
     }
