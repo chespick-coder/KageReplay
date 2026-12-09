@@ -26,6 +26,27 @@ impl WideString {
     }
 }
 
+pub struct MmThreadTask(windows::Win32::Foundation::HANDLE);
+
+impl MmThreadTask {
+    pub fn join(task: &str) -> Self {
+        let name = WideString::new(task);
+        let mut index = 0u32;
+        let handle = unsafe { windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW(name.pcwstr(), &mut index) }.unwrap_or_default();
+        Self(handle)
+    }
+}
+
+impl Drop for MmThreadTask {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0);
+            }
+        }
+    }
+}
+
 pub fn from_wide(buffer: &[u16]) -> String {
     let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..len])
@@ -112,6 +133,86 @@ struct Logger {
     tag: String,
     dir: PathBuf,
     file: Option<File>,
+    repeats: RepeatFilter,
+}
+
+const REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const REPEAT_BURST: u64 = 5;
+const REPEAT_NOTE_EVERY: u64 = 500;
+const REPEAT_TEMPLATES: usize = 256;
+
+struct RepeatEntry {
+    window_start: std::time::Instant,
+    seen: u64,
+    hidden: u64,
+    sample: String,
+}
+
+#[derive(Default)]
+struct RepeatFilter {
+    entries: std::collections::HashMap<String, RepeatEntry>,
+}
+
+fn line_template(line: &str) -> String {
+    let mut template = String::with_capacity(line.len());
+    let mut in_number = false;
+    for c in line.chars() {
+        if c.is_ascii_digit() {
+            if !in_number {
+                template.push('#');
+            }
+            in_number = true;
+        } else {
+            template.push(c);
+            in_number = false;
+        }
+    }
+    template
+}
+
+fn repeat_note(hidden: u64, sample: &str) -> String {
+    let short: String = sample.chars().take(160).collect();
+    format!("(скрыто похожих строк: {hidden}, последняя: {short})")
+}
+
+impl RepeatFilter {
+    fn admit(&mut self, line: &str, now: std::time::Instant) -> (bool, Vec<String>) {
+        let mut notes = Vec::new();
+        if self.entries.len() >= REPEAT_TEMPLATES {
+            self.entries.retain(|_, entry| {
+                let alive = now.duration_since(entry.window_start) < REPEAT_WINDOW;
+                if !alive && entry.hidden > 0 {
+                    notes.push(repeat_note(entry.hidden, &entry.sample));
+                }
+                alive
+            });
+        }
+        let entry = self.entries.entry(line_template(line)).or_insert_with(|| RepeatEntry { window_start: now, seen: 0, hidden: 0, sample: String::new() });
+        if now.duration_since(entry.window_start) >= REPEAT_WINDOW {
+            if entry.hidden > 0 {
+                notes.push(repeat_note(entry.hidden, &entry.sample));
+            }
+            entry.window_start = now;
+            entry.seen = 0;
+            entry.hidden = 0;
+        }
+        entry.seen += 1;
+        if entry.seen <= REPEAT_BURST {
+            return (true, notes);
+        }
+        entry.hidden += 1;
+        entry.sample = line.to_string();
+        if entry.hidden >= REPEAT_NOTE_EVERY {
+            notes.push(repeat_note(std::mem::take(&mut entry.hidden), &entry.sample));
+        }
+        (false, notes)
+    }
+
+    fn drain(&mut self) -> Vec<String> {
+        let notes = self.entries.values().filter(|e| e.hidden > 0).map(|e| repeat_note(e.hidden, &e.sample)).collect();
+        self.entries.clear();
+        notes
+    }
 }
 
 static LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
@@ -179,10 +280,17 @@ pub fn init_logging(tag: &str) {
             }
         }
     }
-    let file = open_log(&dir, tag);
-    let _ = LOGGER.set(Mutex::new(Logger { tag: tag.to_string(), dir, file }));
+    let mut file = open_log(&dir, tag);
+    if let Some(file) = file.as_mut() {
+        for line in EARLY_LINES.lock().drain(..) {
+            let _ = file.write_all(line.as_bytes());
+        }
+        let _ = file.flush();
+    }
+    let _ = LOGGER.set(Mutex::new(Logger { tag: tag.to_string(), dir, file, repeats: RepeatFilter::default() }));
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        flush_log();
         log_line("PANIC", &format!("{info}"));
         default_hook(info);
     }));
@@ -200,13 +308,50 @@ pub fn set_log_dir(dir: PathBuf) {
     logger.dir = dir;
 }
 
+static EARLY_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn flush_log() {
+    let Some(lock) = LOGGER.get() else { return };
+    let mut logger = lock.lock();
+    let notes = logger.repeats.drain();
+    if notes.is_empty() {
+        return;
+    }
+    let stamp = timestamp_string();
+    if let Some(file) = logger.file.as_mut() {
+        for note in notes {
+            let _ = file.write_all(format!("[{stamp}] {note}
+").as_bytes());
+        }
+        let _ = file.flush();
+    }
+}
+
 pub fn log_line(level: &str, message: &str) {
     let stamp = timestamp_string();
     let line = format!("[{stamp}] {level} {message}\n");
-    if let Some(lock) = LOGGER.get() {
-        if let Some(file) = lock.lock().file.as_mut() {
-            let _ = file.write_all(line.as_bytes());
-            let _ = file.flush();
+    match LOGGER.get() {
+        Some(lock) => {
+            let mut logger = lock.lock();
+            let (write, notes) = logger.repeats.admit(&format!("{level} {message}"), std::time::Instant::now());
+            if let Some(file) = logger.file.as_mut() {
+                for note in &notes {
+                    let _ = file.write_all(format!("[{stamp}] {note}
+").as_bytes());
+                }
+                if write {
+                    let _ = file.write_all(line.as_bytes());
+                }
+                if write || !notes.is_empty() {
+                    let _ = file.flush();
+                }
+            }
+        }
+        None => {
+            let mut early = EARLY_LINES.lock();
+            if early.len() < 200 {
+                early.push(line.clone());
+            }
         }
     }
     if cfg!(debug_assertions) {
@@ -309,7 +454,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn format_duration(seconds: f64) -> String {
-    let total = seconds.max(0.0).round() as u64;
+    let total = (seconds.max(0.0) + 0.001).floor() as u64;
     let h = total / 3600;
     let m = (total % 3600) / 60;
     let s = total % 60;
@@ -370,4 +515,54 @@ pub fn local_stamp(time: std::time::SystemTime) -> String {
         }
     }
     format!("{:02}.{:02}.{} {:02}:{:02}", local.wDay, local.wMonth, local.wYear, local.wHour, local.wMinute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_duration, RepeatFilter, REPEAT_BURST, REPEAT_NOTE_EVERY, REPEAT_WINDOW};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn repeated_lines_are_folded() {
+        let start = Instant::now();
+        let mut filter = RepeatFilter::default();
+        for i in 0..REPEAT_BURST {
+            assert_eq!(filter.admit(&format!("WARN frame {i} lost"), start), (true, vec![]));
+        }
+        assert!(!filter.admit("WARN frame 99 lost", start).0);
+        assert!(filter.admit("INFO other", start).0);
+        let (write, notes) = filter.admit("WARN frame 1 lost", start + REPEAT_WINDOW);
+        assert!(write);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("скрыто похожих строк: 1,"));
+    }
+
+    #[test]
+    fn alternating_storm_is_folded() {
+        let start = Instant::now();
+        let mut filter = RepeatFilter::default();
+        let mut written = 0;
+        let mut noted = 0;
+        for i in 0..2000u64 {
+            let at = start + Duration::from_millis(i);
+            for line in [format!("WARN AcquireNextFrame failed 0x887A0026 at {i}"), format!("INFO desktop duplication started {i}")] {
+                let (write, notes) = filter.admit(&line, at);
+                written += write as u64;
+                noted += notes.len();
+            }
+        }
+        assert_eq!(written, REPEAT_BURST * 2);
+        assert_eq!(noted as u64, (2000 - REPEAT_BURST) / REPEAT_NOTE_EVERY * 2);
+        let rest = filter.drain();
+        assert_eq!(rest.len(), 2);
+        assert!(filter.drain().is_empty());
+    }
+
+    #[test]
+    fn durations_drop_fractions() {
+        assert_eq!(format_duration(180.6), "3:00");
+        assert_eq!(format_duration(179.9999999), "3:00");
+        assert_eq!(format_duration(179.4), "2:59");
+        assert_eq!(format_duration(3725.0), "1:02:05");
+    }
 }

@@ -284,6 +284,58 @@ fn scan(dir: PathBuf) -> Vec<ClipItem> {
     items
 }
 
+#[derive(Clone)]
+pub struct RecentVideo {
+    pub path: PathBuf,
+    pub folder: String,
+    pub duration: Option<f64>,
+    pub modified: SystemTime,
+}
+
+pub fn recent_videos(dir: &Path, count: usize) -> Vec<RecentVideo> {
+    let backup_dir = dir.join(crate::config::BACKUP_FOLDER);
+    let export_dir = dir.join(crate::engine::cut::EXPORT_FOLDER);
+    let mut candidates = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0)];
+    while let Some((current, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            let hidden = path.file_name().map(|n| n.to_string_lossy().starts_with('.')).unwrap_or(false);
+            if meta.is_dir() {
+                if depth < 3 && !hidden && path != backup_dir && path != export_dir {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !matches!(ext.as_str(), "mp4" | "mkv" | "mov") {
+                continue;
+            }
+            let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if !has_stamp(&name) {
+                continue;
+            }
+            candidates.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), path));
+        }
+    }
+    candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    candidates
+        .into_iter()
+        .filter(|(_, path)| written_by_kage(path))
+        .take(count)
+        .map(|(modified, path)| {
+            let folder = path.parent().filter(|p| *p != dir).and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+            let duration = match path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
+                Some("mkv") => crate::engine::mkv::probe_duration(&path),
+                _ => probe_duration(&path),
+            };
+            RecentVideo { path, folder, duration, modified }
+        })
+        .collect()
+}
+
 fn recycle(path: &Path) -> bool {
     use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
     let mut from: Vec<u16> = path.as_os_str().encode_wide_vec();
@@ -381,7 +433,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .items
         .iter()
         .filter(|c| match state.filter {
-            Filter::All => !c.backup,
+            Filter::All => !c.backup && !c.export,
             Filter::Replays => !c.backup && !c.screenshot && !c.recording && !c.export,
             Filter::Recordings => !c.backup && c.recording,
             Filter::Screenshots => !c.backup && c.screenshot,

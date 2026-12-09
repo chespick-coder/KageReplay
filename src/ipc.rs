@@ -65,6 +65,14 @@ pub struct ActivityItem {
     pub error: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingClip {
+    pub id: u64,
+    pub recording: bool,
+    pub seconds: f64,
+    pub label: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub engine: EngineStatus,
@@ -76,6 +84,8 @@ pub struct DaemonStatus {
     pub ui_request: Option<(u64, String)>,
     #[serde(default)]
     pub update: crate::update::UpdateStatus,
+    #[serde(default)]
+    pub saving: Vec<PendingClip>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

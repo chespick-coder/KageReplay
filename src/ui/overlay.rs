@@ -1,21 +1,25 @@
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Id, Rect, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Id, Pos2, Rect, Rounding, Sense, Shape, Stroke, Ui};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, RECT};
 
+use super::clips::{recent_videos, RecentVideo};
 use super::theme;
+use super::thumbs::Thumbs;
 use super::widgets::{self, glyph};
 use crate::config::{AppConfig, HotkeyAction};
 use crate::engine::EngineStatus;
-use crate::ipc::{self, Command, Request, Response};
+use crate::ipc::{self, Command, PendingClip, Request, Response};
 use crate::util::{self, WideString};
 
 pub const TITLE: &str = "Kage Replay Overlay";
 const PANEL_WIDTH: f32 = 440.0;
 const PAD: f32 = 26.0;
-const CONTENT_HEIGHT: f32 = 1010.0;
+const CONTENT_HEIGHT: f32 = 1170.0;
+const RECENT_COUNT: usize = 3;
 
 #[derive(Default)]
 struct Live {
@@ -23,6 +27,8 @@ struct Live {
     config: Option<AppConfig>,
     connected: bool,
     levels: Vec<(String, f32)>,
+    saving: Vec<PendingClip>,
+    recent: Vec<RecentVideo>,
 }
 
 struct Overlay {
@@ -37,6 +43,7 @@ struct Overlay {
     busy: bool,
     meters: [f32; 2],
     topmost_at: f64,
+    thumbs: Thumbs,
 }
 
 pub fn close_existing() -> bool {
@@ -131,6 +138,7 @@ fn poll(live: Arc<Mutex<Live>>, ctx: egui::Context) {
     let mut client: Option<ipc::Client> = None;
     let mut config_at = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
     let mut status_at = Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now);
+    let mut scanned: Option<(Vec<u64>, Option<u64>, PathBuf)> = None;
     loop {
         if client.is_none() {
             client = ipc::Client::connect(Duration::from_millis(500)).ok();
@@ -146,8 +154,23 @@ fn poll(live: Arc<Mutex<Live>>, ctx: egui::Context) {
             status_at = Instant::now();
             match c.request(&Request::Status) {
                 Ok(Response::Status(status)) => {
+                    let status = *status;
+                    let signature = (status.saving.iter().map(|p| p.id).collect::<Vec<_>>(), status.activity.first().map(|a| a.id));
+                    let dir = live.lock().config.as_ref().map(|c| c.general.output_dir.clone());
+                    let recent = match dir {
+                        Some(dir) if scanned.as_ref().is_none_or(|(ids, head, scanned_dir)| (ids, head) != (&signature.0, &signature.1) || *scanned_dir != dir) => {
+                            let found = recent_videos(&dir, RECENT_COUNT);
+                            scanned = Some((signature.0, signature.1, dir));
+                            Some(found)
+                        }
+                        _ => None,
+                    };
                     let mut l = live.lock();
                     l.status = Some(status.engine);
+                    l.saving = status.saving;
+                    if let Some(recent) = recent {
+                        l.recent = recent;
+                    }
                     l.connected = true;
                 }
                 _ => ok = false,
@@ -213,6 +236,7 @@ pub fn run() {
             busy: false,
             meters: [0.0; 2],
             topmost_at: 0.0,
+            thumbs: Thumbs::new(cc.egui_ctx.clone()),
         }))
     }));
     if let Err(err) = result {
@@ -224,6 +248,7 @@ enum Action {
     Send(Command),
     Toggle(Command),
     OpenUi(Option<&'static str>),
+    Play(PathBuf),
     Close,
 }
 
@@ -239,6 +264,12 @@ impl Overlay {
                         command.arg(page);
                     }
                     let _ = command.spawn();
+                }
+                self.begin_close(ctx);
+            }
+            Action::Play(path) => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--play").arg(path).spawn();
                 }
                 self.begin_close(ctx);
             }
@@ -327,6 +358,93 @@ fn action_row(ui: &mut Ui, rect: Rect, id: &str, row: Row<'_>) -> bool {
     }
 }
 
+enum Tile<'a> {
+    Saving(&'a PendingClip),
+    Ready(&'a RecentVideo),
+}
+
+fn spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f64) {
+    let period = if theme::reduced_motion() { 1.8 } else { 1.0 };
+    let start = (time / period).fract() as f32 * std::f32::consts::TAU;
+    painter.circle_stroke(center, radius, Stroke::new(2.5_f32, theme::white(26)));
+    let points: Vec<Pos2> = (0..=24).map(|i| start + i as f32 / 24.0 * std::f32::consts::TAU * 0.3).map(|a| center + vec2(a.cos(), a.sin()) * radius).collect();
+    painter.add(Shape::line(points, Stroke::new(2.5_f32, theme::INK)));
+}
+
+fn ago(modified: SystemTime) -> String {
+    let seconds = SystemTime::now().duration_since(modified).map(|d| d.as_secs()).unwrap_or(0);
+    match seconds {
+        0..60 => "только что".to_string(),
+        60..3600 => format!("{} мин назад", seconds / 60),
+        3600..86400 => format!("{} ч назад", seconds / 3600),
+        _ => util::local_stamp(modified),
+    }
+}
+
+fn duration_chip(painter: &egui::Painter, frame: Rect, seconds: f64) {
+    let galley = painter.layout_no_wrap(util::format_duration(seconds), FontId::new(11.0, theme::medium()), theme::INK);
+    let chip = Rect::from_min_size(frame.right_bottom() - vec2(galley.size().x + 12.0 + 6.0, 20.0 + 6.0), vec2(galley.size().x + 12.0, 20.0));
+    painter.rect_filled(chip, Rounding::same(10.0), Color32::from_black_alpha(170));
+    painter.galley(chip.center() - galley.size() / 2.0, galley, theme::INK);
+}
+
+fn clip_tile(ui: &mut Ui, frame: Rect, index: usize, tile: &Tile<'_>, thumbs: &mut Thumbs) -> bool {
+    let id = Id::new(("overlay_recent", index));
+    let ready = matches!(tile, Tile::Ready(_));
+    let caption = Rect::from_min_max(pos2(frame.left(), frame.bottom() + 6.0), pos2(frame.right(), frame.bottom() + 40.0));
+    let response = ui.interact(frame.union(caption), id, if ready { Sense::click() } else { Sense::hover() });
+    let hover = widgets::tween_bool(ui.ctx(), id.with("h"), ready && response.hovered(), 0.16);
+    let press = widgets::tween_bool(ui.ctx(), id.with("p"), ready && response.is_pointer_button_down_on(), 0.1);
+    let frame = frame.shrink(1.5 * press);
+    let painter = ui.painter().clone();
+    let corner = 12.0;
+    painter.rect_filled(frame, Rounding::same(corner), theme::white(8));
+    let small = FontId::new(11.0, egui::FontFamily::Proportional);
+    let (title, detail) = match tile {
+        Tile::Saving(pending) => {
+            let time = ui.input(|i| i.time);
+            spinner(&painter, frame.center() - vec2(0.0, 7.0), 11.0, time);
+            painter.text(frame.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, "Сохраняется", small.clone(), theme::INK_2);
+            widgets::animate_frame(ui.ctx());
+            let title = if pending.recording { "Запись".to_string() } else if pending.label.is_empty() { "Повтор".to_string() } else { pending.label.clone() };
+            let detail = if pending.seconds > 0.0 { format!("{} · только что", util::format_duration(pending.seconds)) } else { "только что".to_string() };
+            (title, detail)
+        }
+        Tile::Ready(video) => {
+            match thumbs.get(ui.ctx(), &video.path) {
+                Some(texture) => {
+                    let size = texture.size_vec2();
+                    let scale = (frame.width() / size.x).max(frame.height() / size.y);
+                    let visible = vec2(frame.width() / (size.x * scale), frame.height() / (size.y * scale));
+                    let uv = Rect::from_center_size(pos2(0.5, 0.5), visible);
+                    let mut shape = egui::epaint::RectShape::filled(frame, Rounding::same(corner), Color32::WHITE);
+                    shape.fill_texture_id = texture.id();
+                    shape.uv = uv;
+                    painter.add(shape);
+                }
+                None => {
+                    painter.text(frame.center(), Align2::CENTER_CENTER, glyph::CLIPS, FontId::new(18.0, theme::icons()), theme::INK_4);
+                }
+            }
+            if hover > 0.01 {
+                painter.rect_filled(frame, Rounding::same(corner), Color32::from_black_alpha((90.0 * hover) as u8));
+                painter.circle_filled(frame.center(), 17.0 * (0.85 + 0.15 * hover), widgets::alpha(theme::INK, hover));
+                widgets::play_icon(&painter, frame.center(), 10.0, widgets::alpha(theme::ON_LIGHT, hover));
+            }
+            if let Some(seconds) = video.duration {
+                duration_chip(&painter, frame, seconds);
+            }
+            let title = if video.folder.is_empty() { video.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default() } else { video.folder.clone() };
+            (title, ago(video.modified))
+        }
+    };
+    painter.rect_stroke(frame, Rounding::same(corner), Stroke::new(1.0_f32, widgets::lerp_color(theme::LINE, theme::LINE_3, hover)));
+    let clip = painter.with_clip_rect(caption);
+    clip.text(caption.left_top(), Align2::LEFT_TOP, title, FontId::new(12.5, theme::medium()), theme::INK);
+    clip.text(caption.left_top() + vec2(0.0, 18.0), Align2::LEFT_TOP, detail, small, theme::INK_3);
+    ready && response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Открыть в плеере").clicked()
+}
+
 fn audio_row(ui: &mut Ui, rect: Rect, title: &str, level: f32, muted: bool, available: bool) -> bool {
     let painter = ui.painter().clone();
     widgets::paint_box(&painter, rect, 16.0, theme::white(6), Some(theme::LINE));
@@ -362,6 +480,12 @@ impl eframe::App for Overlay {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.paint(ctx);
+    }
+}
+
+impl Overlay {
+    fn paint(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         if !self.placed {
             self.placed = true;
@@ -400,10 +524,11 @@ impl eframe::App for Overlay {
         if appear < 1.0 || self.closing.is_some() {
             widgets::animate_frame(ctx);
         }
-        let (status, config, connected, levels) = {
+        let (status, config, connected, levels, saving, recent) = {
             let l = self.live.lock();
-            (l.status.clone(), l.config.clone(), l.connected, l.levels.clone())
+            (l.status.clone(), l.config.clone(), l.connected, l.levels.clone(), l.saving.clone(), l.recent.clone())
         };
+        let thumbs = &mut self.thumbs;
         let e = status.as_ref();
         let mic_names: Vec<String> = e.map(|e| e.audio.iter().filter(|a| a.mic).map(|a| a.name.clone()).collect()).unwrap_or_default();
         let system_names: Vec<String> = e.map(|e| e.audio.iter().filter(|a| !a.mic).map(|a| a.name.clone()).collect()).unwrap_or_default();
@@ -473,15 +598,35 @@ impl eframe::App for Overlay {
                 let save_detail = if full > 0 { format!("Последние {}", util::format_duration(full as f64)) } else { String::new() };
                 let save_hotkey = hotkey_hint(cfg, HotkeyAction::SaveReplay);
                 if action_row(ui, row_rect(y), "save", Row { glyph: glyph::SAVE, title: "Сохранить повтор", detail: &save_detail, hotkey: &save_hotkey, accent: theme::INK, enabled: connected && buffer }) {
-                    action = Some(Action::Send(Command::SaveReplay(None)));
+                    action = Some(Action::Toggle(Command::SaveReplay(None)));
                 }
                 y += row_height + row_gap;
                 let short_detail = format!("Последние {short} с");
                 let short_hotkey = hotkey_hint(cfg, HotkeyAction::SaveShortReplay);
                 if action_row(ui, row_rect(y), "short", Row { glyph: glyph::REPLAY, title: "Короткий клип", detail: &short_detail, hotkey: &short_hotkey, accent: theme::INK, enabled: connected && buffer }) {
-                    action = Some(Action::Send(Command::SaveReplay(Some(short))));
+                    action = Some(Action::Toggle(Command::SaveReplay(Some(short))));
                 }
                 y += row_height + 26.0;
+
+                y = section_title(ui, y, left, "Последние клипы");
+                let tiles: Vec<Tile<'_>> = saving.iter().rev().map(Tile::Saving).chain(recent.iter().map(Tile::Ready)).take(RECENT_COUNT).collect();
+                let tile_gap = 10.0;
+                let tile_width = ((width - tile_gap * (RECENT_COUNT - 1) as f32) / RECENT_COUNT as f32).floor();
+                let tile_height = (tile_width * 9.0 / 16.0).round();
+                if tiles.is_empty() {
+                    let empty = Rect::from_min_size(pos2(left, y), vec2(width, tile_height));
+                    widgets::paint_box(&painter, empty, 12.0, theme::white(5), Some(theme::LINE));
+                    painter.text(empty.center(), Align2::CENTER_CENTER, if connected { "Здесь появятся сохранённые клипы" } else { "Нет связи со службой" }, FontId::new(12.5, egui::FontFamily::Proportional), theme::INK_3);
+                }
+                for (index, tile) in tiles.iter().enumerate() {
+                    let frame = Rect::from_min_size(pos2(left + index as f32 * (tile_width + tile_gap), y), vec2(tile_width, tile_height));
+                    if clip_tile(ui, frame, index, tile, thumbs) {
+                        if let Tile::Ready(video) = tile {
+                            action = Some(Action::Play(video.path.clone()));
+                        }
+                    }
+                }
+                y += tile_height + 40.0 + 22.0;
 
                 y = section_title(ui, y, left, "Запись");
                 let record_detail = if recording { format!("Идёт {}", util::format_duration(e.map(|e| e.recording.elapsed_sec).unwrap_or(0.0))) } else { "Запись экрана в файл".to_string() };
@@ -553,4 +698,34 @@ impl eframe::App for Overlay {
         }
         ctx.request_repaint_after(Duration::from_millis(33));
     }
+}
+
+#[cfg(feature = "selftest")]
+pub fn snapshot(out: &std::path::Path, height: f32) -> anyhow::Result<()> {
+    let ctx = egui::Context::default();
+    theme::install(&ctx, false);
+    let config = AppConfig::load();
+    let recent = recent_videos(&config.general.output_dir, RECENT_COUNT);
+    let live = Live {
+        config: Some(config),
+        connected: true,
+        saving: vec![PendingClip { id: 1, recording: false, seconds: 120.0, label: "Stalzone".into() }],
+        recent,
+        ..Default::default()
+    };
+    let mut overlay = Overlay {
+        live: Arc::new(Mutex::new(live)),
+        monitor: None,
+        window: None,
+        revealed: 0,
+        placed: true,
+        had_focus: false,
+        opened_at: -10.0,
+        closing: None,
+        busy: false,
+        meters: [0.0; 2],
+        topmost_at: 0.0,
+        thumbs: Thumbs::new(ctx.clone()),
+    };
+    super::snapshot_ui(&ctx, PANEL_WIDTH, height, out, 90, |ctx| overlay.paint(ctx))
 }

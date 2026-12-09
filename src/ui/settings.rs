@@ -21,7 +21,10 @@ fn profile_bar(app: &mut App, ui: &mut egui::Ui) {
                     .iter()
                     .map(|(i, n)| (*i, if *i == active { format!("{n}  · активный") } else { n.clone() }))
                     .collect();
-                if widgets::combo(ui, "profile_bar", &mut editing, &options, 220.0) {
+                let font = egui::FontId::new(14.0, theme::medium());
+                let widest = options.iter().map(|(_, label)| ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), theme::INK).size().x)).fold(0.0, f32::max);
+                let width = (widest + 56.0).clamp(220.0, 420.0).ceil();
+                if widgets::combo(ui, "profile_bar", &mut editing, &options, width) {
                     app.editing = editing;
                 }
                 if app.editing != active {
@@ -48,8 +51,9 @@ fn estimate_mb_per_minute(video: &VideoSettings, audio: &AudioSettings) -> f64 {
         RateControl::Vbr => video.bitrate_kbps as f64 * 0.85,
         RateControl::Quality => video.max_bitrate_kbps as f64 * 0.6,
     };
+    let lanes = video.sources.len().max(1) as f64;
     let audio_kbps = audio.bitrate_kbps as f64 * audio.track_count() as f64;
-    (kbps + audio_kbps) * 60.0 / 8.0 / 1024.0
+    (kbps * lanes + audio_kbps) * 60.0 / 8.0 / 1024.0
 }
 
 fn start_tune(video: VideoSettings, ctx: egui::Context) -> crossbeam_channel::Receiver<Result<(VideoSettings, String), String>> {
@@ -868,7 +872,10 @@ pub fn replay(app: &mut App, ui: &mut egui::Ui, _frame: &Frame<'_>) {
     widgets::page_header(ui, "Настройки", "Повторы и запись", "Длительность мгновенного повтора, хранение буфера и параметры длинной записи.");
     profile_bar(app, ui);
     let mut new_game = std::mem::take(&mut app.new_game);
-    let Some(profile) = profile(app) else { return };
+    let editing = app.editing;
+    let Some(draft) = app.draft.as_mut() else { return };
+    let general = &mut draft.general;
+    let Some(profile) = draft.profiles.get_mut(editing) else { return };
     let per_minute = estimate_mb_per_minute(&profile.video, &profile.audio);
     let r = &mut profile.replay;
     widgets::card(ui, |ui| {
@@ -927,7 +934,24 @@ pub fn replay(app: &mut App, ui: &mut egui::Ui, _frame: &Frame<'_>) {
             let color = if need > r.max_memory_mb as f64 { theme::AMBER } else { theme::INK_3 };
             ui.label(RichText::new(format!("Для {} при текущем битрейте нужно ≈ {:.0} МБ", util::format_duration(r.duration_sec as f64), need)).color(color).size(13.0));
         } else {
-            ui.label(widgets::faint(format!("Буфер займёт ≈ {:.0} МБ на диске. Данные пишутся кусками по 64 МБ в скрытую служебную папку и удаляются автоматически. Папка задаётся в разделе «Общие».", need)));
+            widgets::setting_row(ui, "Предел кеша на диске", "Общий для всех профилей. Если буфер упрётся в предел, самые старые секунды удаляются", |ui| {
+                widgets::slider(ui, egui::Slider::new(&mut general.max_cache_gb, 1..=500).logarithmic(true).suffix(" ГБ"));
+            });
+            let limit_mb = general.max_cache_gb as f64 * 1024.0;
+            let need_text = util::format_bytes((need * 1024.0 * 1024.0) as u64);
+            if need > limit_mb * 0.9 {
+                ui.label(
+                    RichText::new(format!(
+                        "Для {} при текущем битрейте нужно ≈ {need_text}, а предел кеша {} ГБ. Повтор получится короче - увеличьте предел",
+                        util::format_duration(r.duration_sec as f64),
+                        general.max_cache_gb
+                    ))
+                    .color(theme::AMBER)
+                    .size(13.0),
+                );
+            } else {
+                ui.label(widgets::faint(format!("Буфер займёт ≈ {need_text} на диске. Данные пишутся кусками по 64 МБ в скрытую служебную папку и удаляются автоматически. Папка задаётся в разделе «Общие».")));
+            }
         }
     });
     widgets::gap(ui);

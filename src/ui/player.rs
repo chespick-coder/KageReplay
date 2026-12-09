@@ -9,7 +9,7 @@ use super::theme;
 use super::video_gl::{self, VideoSurface};
 use super::widgets::{self, glyph};
 use crate::daemon::shell;
-use crate::engine::playback::Playback;
+use crate::engine::playback::{Playback, SPEEDS};
 use crate::util;
 
 pub struct PlayerView {
@@ -28,7 +28,15 @@ pub struct PlayerView {
     drag_was_playing: Option<bool>,
     last_seek_sent: f64,
     pending_track: Option<usize>,
+    speed: f64,
     closing: bool,
+    standalone: bool,
+}
+
+const SPEED_WIDTH: f32 = 92.0;
+
+fn speed_label(speed: f64) -> String {
+    format!("{}x", format!("{speed}").replace('.', ","))
 }
 
 const SKIP: &str = "\u{E893}";
@@ -57,10 +65,19 @@ impl PlayerView {
             drag_was_playing: None,
             last_seek_sent: 0.0,
             pending_track: None,
+            speed: 1.0,
             closing: false,
+            standalone: false,
         };
         view.load(ctx);
         view
+    }
+
+    pub fn set_standalone(&mut self, standalone: bool) {
+        self.standalone = standalone;
+        if standalone {
+            self.opened_at = -10.0;
+        }
     }
 
     pub fn covers_screen(&self, ctx: &egui::Context) -> bool {
@@ -117,6 +134,19 @@ impl PlayerView {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
+    fn set_speed(&mut self, speed: f64) {
+        self.speed = speed;
+        if let Some(p) = &self.playback {
+            p.set_rate(speed);
+        }
+    }
+
+    fn shift_speed(&mut self, delta: isize) {
+        let current = SPEEDS.iter().position(|s| (s - self.speed).abs() < 1e-6).unwrap_or(2) as isize;
+        let next = (current + delta).clamp(0, SPEEDS.len() as isize - 1) as usize;
+        self.set_speed(SPEEDS[next]);
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             return;
@@ -151,6 +181,12 @@ impl PlayerView {
             self.volume = (self.volume - 0.05).max(0.0);
             self.apply_volume();
         }
+        if pressed(Key::Period) {
+            self.shift_speed(1);
+        }
+        if pressed(Key::Comma) {
+            self.shift_speed(-1);
+        }
         let Some(p) = &self.playback else { return };
         if pressed(Key::Space) || pressed(Key::K) {
             p.toggle();
@@ -177,6 +213,7 @@ impl PlayerView {
                 match result {
                     Ok(playback) => {
                         playback.set_volume(if self.muted { 0.0 } else { self.volume });
+                        playback.set_rate(self.speed);
                         playback.seek(0.0);
                         playback.play();
                         self.playback = Some(playback);
@@ -236,7 +273,13 @@ impl PlayerView {
             .show(ctx, |ui| {
                 ui.set_min_size(screen.size());
                 let painter = ui.painter();
-                let backdrop = if self.fullscreen { Color32::BLACK } else { Color32::from_rgba_unmultiplied(3, 3, 3, (232.0 * appear) as u8) };
+                let backdrop = if self.fullscreen {
+                    Color32::BLACK
+                } else if self.standalone {
+                    theme::PANEL
+                } else {
+                    Color32::from_rgba_unmultiplied(3, 3, 3, (232.0 * appear) as u8)
+                };
                 painter.rect_filled(screen, Rounding::ZERO, backdrop);
                 ui.interact(screen, Id::new("kage_player_block"), Sense::click());
                 ui.multiply_opacity(appear);
@@ -265,16 +308,21 @@ impl PlayerView {
     }
 
     fn window_layout(&mut self, ui: &mut Ui, screen: Rect) {
-        let width = (screen.width() - 80.0).clamp(400.0, 1280.0);
-        let video_height = (width * 9.0 / 16.0).min(screen.height() - 220.0).max(160.0);
-        let video_width = (video_height * 16.0 / 9.0).min(width);
-        let panel_height = video_height + 150.0;
-        let video_height = video_height - 8.0;
-        let video_width = video_width * video_height / (video_height + 8.0);
-        let panel_width = (video_width + 32.0).max(560.0f32.min(screen.width() - 24.0));
-        let panel = Rect::from_center_size(screen.center(), vec2(panel_width, panel_height));
-        let panel = widgets::snap(ui.painter(), panel);
-        widgets::paint_box(ui.painter(), panel, 26.0, theme::PANEL, Some(theme::LINE_2));
+        let (panel, video_width, video_height) = if self.standalone {
+            let video_height = ((screen.width() - 40.0) * 9.0 / 16.0).min(screen.height() - 158.0).max(120.0);
+            (screen, video_height * 16.0 / 9.0, video_height)
+        } else {
+            let width = (screen.width() - 80.0).clamp(400.0, 1280.0);
+            let video_height = (width * 9.0 / 16.0).min(screen.height() - 220.0).max(160.0);
+            let video_width = (video_height * 16.0 / 9.0).min(width);
+            let panel_height = video_height + 150.0;
+            let video_height = video_height - 8.0;
+            let video_width = video_width * video_height / (video_height + 8.0);
+            let panel_width = (video_width + 32.0).max(560.0f32.min(screen.width() - 24.0));
+            let panel = widgets::snap(ui.painter(), Rect::from_center_size(screen.center(), vec2(panel_width, panel_height)));
+            widgets::paint_box(ui.painter(), panel, 26.0, theme::PANEL, Some(theme::LINE_2));
+            (panel, video_width, video_height)
+        };
         let top = Rect::from_min_size(panel.min + vec2(20.0, 14.0), vec2(panel.width() - 40.0, 48.0));
         let (name, meta) = self.title();
         let painter = ui.painter().clone();
@@ -283,7 +331,7 @@ impl PlayerView {
         let meta_galley = painter.layout_no_wrap(meta, FontId::new(12.5, egui::FontFamily::Proportional), theme::INK_3);
         painter.with_clip_rect(Rect::from_min_max(top.min, pos2(top.right() - 170.0, top.bottom()))).galley(painter.round_pos_to_pixels(top.min + vec2(0.0, 27.0)), meta_galley, theme::INK_3);
         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(top.right() - 170.0, top.top()), top.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        if widgets::icon_button(&mut buttons, glyph::CLOSE, "Закрыть (Esc)").clicked() {
+        if !self.standalone && widgets::icon_button(&mut buttons, glyph::CLOSE, "Закрыть (Esc)").clicked() {
             self.closing = true;
         }
         if widgets::icon_button(&mut buttons, glyph::OPEN, "Открыть во внешнем плеере").clicked() {
@@ -432,7 +480,7 @@ impl PlayerView {
         let short_time = util::format_duration(position);
         let text_width = |text: &str| ui.painter().layout_no_wrap(text.to_string(), time_font.clone(), theme::INK_2).size().x;
         let left_width = small * 4.0 + large * 2.0 + gap * 2.0 + 16.0;
-        let right_fixed = small * 4.0 + 24.0 + 16.0;
+        let right_fixed = small * 4.0 + 24.0 + 16.0 + SPEED_WIDTH + 6.0;
         let slider_width = 80.0;
         let combo_min = 100.0;
         let longest_track = tracks.iter().map(|t| ui.painter().layout_no_wrap(t.clone(), time_font.clone(), theme::INK).size().x).fold(0.0f32, f32::max);
@@ -480,6 +528,17 @@ impl PlayerView {
             self.apply_volume();
         }
         right -= small + 6.0;
+        {
+            let area = Rect::from_min_max(pos2(right - SPEED_WIDTH, row_y - 14.0), pos2(right, row_y + 14.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            let mut chosen = SPEEDS.iter().position(|s| (s - self.speed).abs() < 1e-6).unwrap_or(2);
+            let options: Vec<(usize, String)> = SPEEDS.iter().enumerate().map(|(i, s)| (i, speed_label(*s))).collect();
+            if widgets::combo_sized(&mut child, "kp_speed", &mut chosen, &options, SPEED_WIDTH, 28.0, 12.5) {
+                self.set_speed(SPEEDS[chosen]);
+            }
+            child.interact(area, Id::new("kp_speed_tip"), Sense::hover()).on_hover_text("Скорость воспроизведения (, и .)");
+            right -= SPEED_WIDTH + 6.0;
+        }
         if combo_width >= combo_min {
             let area = Rect::from_min_max(pos2(right - combo_width, row_y - 14.0), pos2(right, row_y + 14.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -526,7 +585,7 @@ impl PlayerView {
         let now = ui.input(|i| i.time);
         if response.dragged() {
             if let Some(pointer) = response.interact_pointer_pos() {
-                if now - self.last_seek_sent > 0.03 {
+                if now - self.last_seek_sent > 0.016 {
                     self.last_seek_sent = now;
                     p.scrub(target_at(pointer.x));
                 }

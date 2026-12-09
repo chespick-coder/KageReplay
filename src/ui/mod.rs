@@ -171,10 +171,10 @@ fn reduced_motion() -> bool {
     !enabled.as_bool()
 }
 
-fn style_title_bar() -> bool {
+fn style_title_bar(window_title: &str) -> bool {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
-    let title = WideString::new(util::APP_NAME);
+    let title = WideString::new(window_title);
     unsafe {
         let Ok(hwnd) = FindWindowW(windows::core::PCWSTR::null(), title.pcwstr()) else { return false };
         let mut pid = 0u32;
@@ -230,8 +230,8 @@ pub fn run(start_page: Option<&str>, play: Option<PathBuf>) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(util::APP_NAME)
-            .with_inner_size([1240.0, 820.0])
-            .with_min_inner_size([980.0, 640.0])
+            .with_inner_size(fit_screen([1240.0, 820.0]))
+            .with_min_inner_size(fit_screen([980.0, 640.0]))
             .with_icon(Arc::new(icon)),
         vsync: false,
         centered: true,
@@ -253,6 +253,69 @@ pub fn run(start_page: Option<&str>, play: Option<PathBuf>) {
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::MessageBoxW(None, text.pcwstr(), caption.pcwstr(), windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR);
         }
+    }
+}
+
+struct PlayerApp {
+    view: player::PlayerView,
+    title: String,
+    title_styled: bool,
+}
+
+impl eframe::App for PlayerApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.02, 0.02, 0.02, 1.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.title_styled {
+            self.title_styled = style_title_bar(&self.title);
+        }
+        widgets::begin_frame(ctx, 0.001);
+        if !self.view.show(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+fn fit_screen(size: [f32; 2]) -> [f32; 2] {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    let mut area = RECT::default();
+    let found = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut area as *mut RECT as *mut std::ffi::c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    if found.is_err() || area.right <= area.left || area.bottom <= area.top {
+        return size;
+    }
+    let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }.max(96) as f32 / 96.0;
+    let width = (area.right - area.left) as f32 / scale - 40.0;
+    let height = (area.bottom - area.top) as f32 / scale - 40.0;
+    [size[0].min(width.max(480.0)).round(), size[1].min(height.max(360.0)).round()]
+}
+
+pub fn run_player(path: PathBuf) {
+    util::init_logging("player");
+    let size = 128;
+    let icon = egui::IconData { rgba: crate::icon_art::render_icon_rgba(size), width: size, height: size };
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let title = format!("{stem} - {}", util::APP_NAME);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(title.clone())
+            .with_inner_size(fit_screen([1280.0, 860.0]))
+            .with_min_inner_size(fit_screen([640.0, 480.0]))
+            .with_icon(Arc::new(icon)),
+        vsync: false,
+        centered: true,
+        ..Default::default()
+    };
+    let result = eframe::run_native(&title.clone(), options, Box::new(move |cc| {
+        theme::install(&cc.egui_ctx, reduced_motion());
+        let mut view = player::PlayerView::new(&cc.egui_ctx, vec![path], 0, 0.8);
+        view.set_standalone(true);
+        Ok(Box::new(PlayerApp { view, title, title_styled: false }))
+    }));
+    if let Err(err) = result {
+        crate::log_error!("player failed: {err}");
     }
 }
 
@@ -780,7 +843,7 @@ impl eframe::App for App {
             self.page_epoch = ctx.input(|i| i.time).max(0.001);
         }
         if !self.title_styled {
-            self.title_styled = style_title_bar();
+            self.title_styled = style_title_bar(util::APP_NAME);
         }
         self.sync_config(config);
         self.clamp_editing();
@@ -800,8 +863,11 @@ impl eframe::App for App {
                 self.flash("Настройки применены", false);
             }
         }
-        self.handle_hotkey_capture(ctx);
         self.poll_folder_pick();
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            return;
+        }
+        self.handle_hotkey_capture(ctx);
         self.update_meters(ctx, &levels);
         widgets::begin_frame(ctx, self.page_epoch);
         self.paint_background(ctx);
@@ -890,28 +956,43 @@ impl eframe::App for App {
 }
 
 #[cfg(feature = "selftest")]
-pub fn snapshot_player(clip: std::path::PathBuf, width: f32, height: f32, out: &std::path::Path, cutter: bool) -> anyhow::Result<()> {
-    use std::io::Write;
+pub fn cutter_drag_selftest(clip: std::path::PathBuf) -> anyhow::Result<()> {
+    cutter::drag_selftest(clip)
+}
+
+#[cfg(feature = "selftest")]
+pub fn snapshot_player(clip: std::path::PathBuf, width: f32, height: f32, out: &std::path::Path, mode: &str) -> anyhow::Result<()> {
     let ctx = egui::Context::default();
     theme::install(&ctx, false);
+    let cutter = mode.starts_with("cut");
     let mut view = player::PlayerView::new(&ctx, vec![clip.clone()], 0, 0.8);
+    view.set_standalone(mode == "alone");
     let mut cut_view = cutter::CutterView::new(&ctx, clip, std::env::temp_dir(), 0.8);
+    if mode == "cutexport" {
+        cut_view.open_export_dialog();
+    }
+    snapshot_ui(&ctx, width, height, out, if cutter { 150 } else { 60 }, |ctx| {
+        if cutter {
+            cut_view.show(ctx);
+        } else {
+            view.show(ctx);
+        }
+    })
+}
+
+#[cfg(feature = "selftest")]
+pub fn snapshot_ui(ctx: &egui::Context, width: f32, height: f32, out: &std::path::Path, frames: usize, mut draw: impl FnMut(&egui::Context)) -> anyhow::Result<()> {
+    use std::io::Write;
     let started = std::time::Instant::now();
     let mut font: Option<(usize, usize, Vec<u8>)> = None;
     let mut output = None;
-    for _ in 0..if cutter { 150 } else { 60 } {
+    for _ in 0..frames {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
             time: Some(started.elapsed().as_secs_f64()),
             ..Default::default()
         };
-        let full = ctx.run(input, |ctx| {
-            if cutter {
-                cut_view.show(ctx);
-            } else {
-                view.show(ctx);
-            }
-        });
+        let full = ctx.run(input, &mut draw);
         for (id, delta) in &full.textures_delta.set {
             if *id == egui::TextureId::default() {
                 if let egui::ImageData::Font(image) = &delta.image {

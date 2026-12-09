@@ -311,6 +311,9 @@ impl Download {
 }
 
 fn download_and_launch(release: &Release, stage: &Mutex<DownloadStage>, cancel: &AtomicBool, on_change: &dyn Fn()) -> Result<()> {
+    let Some(expected) = &release.sha256 else {
+        bail!("GitHub не прислал контрольную сумму установщика, обновление не установлено");
+    };
     let mut last_report = 0u64;
     let reply = http::get(&release.asset_url, &[], |done, total| {
         if done - last_report >= 128 * 1024 || Some(done) == total {
@@ -328,10 +331,8 @@ fn download_and_launch(release: &Release, stage: &Mutex<DownloadStage>, cancel: 
     if release.asset_size > 0 && reply.body.len() as u64 != release.asset_size {
         bail!("файл скачался не полностью");
     }
-    if let Some(expected) = &release.sha256 {
-        if &sha256_hex(&reply.body)? != expected {
-            bail!("контрольная сумма не совпала, файл повреждён");
-        }
+    if &sha256_hex(&reply.body)? != expected {
+        bail!("контрольная сумма не совпала, файл повреждён");
     }
     if !reply.body.starts_with(b"MZ") {
         bail!("скачанный файл не похож на установщик");

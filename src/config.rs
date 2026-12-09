@@ -804,9 +804,12 @@ impl AppConfig {
         static SAVING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let _guard = SAVING.lock();
         let path = Self::path();
-        let tmp = path.with_extension("tmp");
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, &path)?;
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -854,6 +857,12 @@ impl AppConfig {
             g.disk_buffer_dir = util::default_disk_buffer_dir();
         }
         g.max_cache_gb = g.max_cache_gb.clamp(1, 500);
+        let mut seen = Vec::new();
+        self.hotkeys.bindings.retain(|(action, _)| {
+            let first = !seen.contains(action);
+            seen.push(*action);
+            first
+        });
         let defaults = HotkeySettings::default();
         for action in HotkeyAction::ALL {
             if !self.hotkeys.bindings.iter().any(|(a, _)| *a == action) {
