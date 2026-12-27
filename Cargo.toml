@@ -1,8 +1,8 @@
 [package]
 name = "kage-replay"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
-description = "Kage Replay - фоновая запись экрана и мгновенные повторы"
+description = "Kage Replay - background screen recording and instant replays"
 build = "build.rs"
 
 [[bin]]
@@ -32,6 +32,9 @@ features = [
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Security",
+    "Security_Authorization",
+    "Security_Authorization_AppCapabilityAccess",
     "Win32_Foundation",
     "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",

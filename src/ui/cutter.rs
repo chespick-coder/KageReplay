@@ -65,16 +65,12 @@ struct Track {
 const EXPORT_FPS: [u32; 6] = [24, 30, 60, 120, 144, 240];
 
 fn segments_noun(count: usize) -> &'static str {
-    match (count % 10, count % 100) {
-        (1, n) if n != 11 => "отрезок",
-        (2..=4, n) if !(12..=14).contains(&n) => "отрезка",
-        _ => "отрезков",
-    }
+    crate::i18n::counted(count, ["отрезок", "отрезка", "отрезков"], ["segment", "segments"])
 }
 
 fn source_mark(label: String, source: bool) -> String {
     if source {
-        format!("{label} (исходный)")
+        tf!("{label} (исходный)", "{label} (original)")
     } else {
         label
     }
@@ -82,8 +78,8 @@ fn source_mark(label: String, source: bool) -> String {
 
 fn fps_label(fps: Option<u32>, source: (u32, u32)) -> String {
     match fps {
-        Some(f) => format!("{f} к/с"),
-        None => format!("{} к/с", (source.0 as f64 / source.1.max(1) as f64 * 100.0).round() / 100.0),
+        Some(f) => tf!("{f} к/с", "{f} fps"),
+        None => tf!("{} к/с", "{} fps", (source.0 as f64 / source.1.max(1) as f64 * 100.0).round() / 100.0),
     }
 }
 
@@ -193,7 +189,7 @@ impl CutterView {
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let now = ctx.input(|i| i.time);
         let mut view = Self {
-            name: format!("{stem} (обрезка)"),
+            name: tf!("{stem} (обрезка)", "{stem} (trimmed)"),
             path,
             export_dir,
             playback: None,
@@ -557,16 +553,16 @@ impl CutterView {
         let painter = ui.painter().clone();
         let name = self.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let clip = Rect::from_min_max(rect.min, pos2(rect.right() - 60.0, rect.bottom()));
-        let title = painter.layout_no_wrap(format!("Обрезка · {name}"), FontId::new(17.0, theme::bold()), theme::INK);
+        let title = painter.layout_no_wrap(tf!("Обрезка · {name}", "Trim · {name}"), FontId::new(17.0, theme::bold()), theme::INK);
         painter.with_clip_rect(clip).galley(painter.round_pos_to_pixels(rect.min + vec2(0.0, 4.0)), title, theme::INK);
         let meta = match &self.info {
-            Some(info) => format!("{} · {}×{} · {:.0} к/с · {}", info.codec, info.width, info.height, info.fps, util::format_duration(info.duration)),
-            None => "Открываем клип…".to_string(),
+            Some(info) => tf!("{} · {}×{} · {:.0} к/с · {}", "{} · {}×{} · {:.0} fps · {}", info.codec, info.width, info.height, info.fps, util::format_duration(info.duration)),
+            None => t!("Открываем клип…", "Opening the clip…").to_string(),
         };
         let meta = painter.layout_no_wrap(meta, FontId::new(12.5, egui::FontFamily::Proportional), theme::INK_3);
         painter.with_clip_rect(clip).galley(painter.round_pos_to_pixels(rect.min + vec2(0.0, 27.0)), meta, theme::INK_3);
         let mut buttons = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.right() - 60.0, rect.top()), rect.max)).layout(Layout::right_to_left(Align::Center)));
-        if widgets::icon_button(&mut buttons, glyph::CLOSE, "Закрыть (Esc)").clicked() {
+        if widgets::icon_button(&mut buttons, glyph::CLOSE, t!("Закрыть (Esc)", "Close (Esc)")).clicked() {
             self.closing = true;
         }
     }
@@ -619,16 +615,16 @@ impl CutterView {
         let mut child = ui.new_child(UiBuilder::new().max_rect(buttons).layout(Layout::right_to_left(Align::Center)));
         child.spacing_mut().item_spacing.x = 8.0;
         let enabled = self.playback.is_some() && !self.busy();
-        let reset = if compact { widgets::icon_button(&mut child, glyph::REFRESH, "Вернуть весь клип") } else { widgets::button_sm(&mut child, Tone::Ghost, glyph::REFRESH, "Весь клип", enabled).on_hover_text("Вернуть весь клип одним отрезком") };
+        let reset = if compact { widgets::icon_button(&mut child, glyph::REFRESH, t!("Вернуть весь клип", "Restore the whole clip")) } else { widgets::button_sm(&mut child, Tone::Ghost, glyph::REFRESH, t!("Весь клип", "Whole clip"), enabled).on_hover_text(t!("Вернуть весь клип одним отрезком", "Restore the whole clip as one segment")) };
         if reset.clicked() && enabled {
             self.reset();
         }
         let can_delete = enabled && self.selected.is_some();
-        let delete = if compact { widgets::icon_button(&mut child, glyph::DELETE, "Убрать выбранный отрезок (Delete)") } else { widgets::button_sm(&mut child, Tone::Ghost, glyph::DELETE, "Убрать отрезок", can_delete).on_hover_text("Убрать выбранный отрезок (Delete)") };
+        let delete = if compact { widgets::icon_button(&mut child, glyph::DELETE, t!("Убрать выбранный отрезок (Delete)", "Remove the selected segment (Delete)")) } else { widgets::button_sm(&mut child, Tone::Ghost, glyph::DELETE, t!("Убрать отрезок", "Remove segment"), can_delete).on_hover_text(t!("Убрать выбранный отрезок (Delete)", "Remove the selected segment (Delete)")) };
         if delete.clicked() && can_delete {
             self.delete_selected();
         }
-        let split = if compact { widgets::icon_button(&mut child, glyph::CUT, "Разрезать по курсору (S)") } else { widgets::button_sm(&mut child, Tone::Ghost, glyph::CUT, "Разрезать", enabled).on_hover_text("Разрезать по курсору (S)") };
+        let split = if compact { widgets::icon_button(&mut child, glyph::CUT, t!("Разрезать по курсору (S)", "Split at the cursor (S)")) } else { widgets::button_sm(&mut child, Tone::Ghost, glyph::CUT, t!("Разрезать", "Split"), enabled).on_hover_text(t!("Разрезать по курсору (S)", "Split at the cursor (S)")) };
         if split.clicked() && enabled {
             self.split();
         }
@@ -841,12 +837,12 @@ impl CutterView {
         child.spacing_mut().item_spacing.x = 8.0;
         if let Some(job) = &self.job {
             let fraction = job.progress.fraction();
-            child.label(widgets::medium(format!("Сохраняем… {:.0} %", fraction * 100.0), 14.0));
+            child.label(widgets::medium(tf!("Сохраняем… {:.0} %", "Saving… {:.0} %", fraction * 100.0), 14.0));
             child.add_space(8.0);
             let bar = (rect.width() - 340.0).max(120.0);
             child.allocate_ui(vec2(bar, 8.0), |ui| widgets::progress(ui, fraction, theme::INK, 8.0));
             child.add_space(8.0);
-            if widgets::button_sm(&mut child, Tone::Ghost, glyph::CLOSE, "Отменить", true).clicked() {
+            if widgets::button_sm(&mut child, Tone::Ghost, glyph::CLOSE, t!("Отменить", "Cancel"), true).clicked() {
                 job.progress.cancel.store(true, Ordering::Relaxed);
             }
             return;
@@ -854,17 +850,18 @@ impl CutterView {
         match &self.finished {
             Some(Ok(path)) => {
                 let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let folder = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 child.label(widgets::icon(glyph::CHECK, 16.0).color(theme::GOOD));
-                child.label(widgets::medium(format!("Сохранено в «{}»: {file}", cut::EXPORT_FOLDER), 14.0));
+                child.label(widgets::medium(tf!("Сохранено в «{}»: {file}", "Saved to “{}”: {file}", folder), 14.0));
                 let path = path.clone();
                 child.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::button_sm(ui, Tone::Light, "", "Готово", true).clicked() {
+                    if widgets::button_sm(ui, Tone::Light, "", t!("Готово", "Done"), true).clicked() {
                         self.closing = true;
                     }
-                    if widgets::button_sm(ui, Tone::Ghost, glyph::FOLDER, "Показать в папке", true).clicked() {
+                    if widgets::button_sm(ui, Tone::Ghost, glyph::FOLDER, t!("Показать в папке", "Show in folder"), true).clicked() {
                         shell::reveal_file(&path.display().to_string());
                     }
-                    if widgets::button_sm(ui, Tone::Ghost, glyph::CUT, "Резать дальше", true).clicked() {
+                    if widgets::button_sm(ui, Tone::Ghost, glyph::CUT, t!("Резать дальше", "Keep trimming"), true).clicked() {
                         self.finished = None;
                     }
                 });
@@ -875,7 +872,7 @@ impl CutterView {
                 child.label(widgets::icon(glyph::WARNING, 16.0).color(theme::RED));
                 child.label(widgets::medium(text, 14.0).color(theme::RED));
                 child.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::button_sm(ui, Tone::Ghost, "", "Понятно", true).clicked() {
+                    if widgets::button_sm(ui, Tone::Ghost, "", t!("Понятно", "Got it"), true).clicked() {
                         self.finished = None;
                     }
                 });
@@ -885,7 +882,7 @@ impl CutterView {
         }
         let total = self.total();
         let count = self.segments.len();
-        child.label(widgets::faint(format!("Итог {} · {count} {}", precise(total), segments_noun(count))));
+        child.label(widgets::faint(tf!("Итог {} · {count} {}", "Result {} · {count} {}", precise(total), segments_noun(count))));
         if let Some(info) = &self.info {
             let summary = format!("{} · {} · {}", container_name(self.format.container.unwrap_or(info.container)), self.format.codec.unwrap_or(info.video_codec).short(), fps_label(self.format.fps, info.frame_rate));
             child.label(widgets::faint(format!("·  {summary}")));
@@ -893,7 +890,7 @@ impl CutterView {
         let ready = self.playback.is_some() && count > 0 && total > 0.0;
         let mut open = false;
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            open = widgets::button_sm(ui, Tone::Light, glyph::SAVE, "Экспорт", ready).clicked() && ready;
+            open = widgets::button_sm(ui, Tone::Light, glyph::SAVE, t!("Экспорт", "Export"), ready).clicked() && ready;
         });
         if open {
             if let Some(p) = &self.playback {
@@ -938,23 +935,23 @@ impl CutterView {
         let mut close = false;
         let mut start = false;
         inner.allocate_ui_with_layout(vec2(inner_width, 36.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(widgets::strong("Экспорт", 18.0));
+            ui.label(widgets::strong(t!("Экспорт", "Export"), 18.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                close = widgets::icon_button(ui, glyph::CLOSE, "Закрыть (Esc)").clicked();
+                close = widgets::icon_button(ui, glyph::CLOSE, t!("Закрыть (Esc)", "Close (Esc)")).clicked();
             });
         });
         let total = self.total();
         let count = self.segments.len();
-        inner.label(widgets::faint(format!("Итог {} · {count} {}", precise(total), segments_noun(count))));
+        inner.label(widgets::faint(tf!("Итог {} · {count} {}", "Result {} · {count} {}", precise(total), segments_noun(count))));
         inner.add_space(10.0);
-        inner.label(widgets::faint("Название файла"));
-        widgets::text_field(&mut inner, egui::TextEdit::singleline(&mut self.name).hint_text("Название файла").desired_width(inner_width - 24.0));
+        inner.label(widgets::faint(t!("Название файла", "File name")));
+        widgets::text_field(&mut inner, egui::TextEdit::singleline(&mut self.name).hint_text(t!("Название файла", "File name")).desired_width(inner_width - 24.0));
         if !self.tracks.is_empty() {
             inner.add_space(8.0);
-            inner.label(widgets::faint("Звук"));
+            inner.label(widgets::faint(t!("Звук", "Audio")));
             inner.horizontal_wrapped(|ui| {
                 for track in &mut self.tracks {
-                    widgets::chip_toggle(ui, &track.name, &mut track.on).on_hover_text(if track.on { "Дорожка попадёт в файл. Нажмите, чтобы убрать" } else { "Дорожка не попадёт в файл. Нажмите, чтобы вернуть" });
+                    widgets::chip_toggle(ui, &track.name, &mut track.on).on_hover_text(if track.on { t!("Дорожка попадёт в файл. Нажмите, чтобы убрать", "This track will be in the file. Click to remove it") } else { t!("Дорожка не попадёт в файл. Нажмите, чтобы вернуть", "This track will not be in the file. Click to add it back") });
                 }
             });
         }
@@ -962,17 +959,17 @@ impl CutterView {
         self.format_controls(&mut inner, inner_width);
         inner.add_space(12.0);
         inner.allocate_ui_with_layout(vec2(inner_width, 24.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(widgets::faint("Примерный вес"));
+            ui.label(widgets::faint(t!("Примерный вес", "Approximate size")));
             let size = self.estimate().map(|bytes| format!("≈ {}", util::format_bytes(bytes as u64))).unwrap_or_else(|| "-".into());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(widgets::medium(size, 15.0)).on_hover_text("Битрейт исходника × длительность. Реальный размер может немного отличаться");
+                ui.label(widgets::medium(size, 15.0)).on_hover_text(t!("Битрейт исходника × длительность. Реальный размер может немного отличаться", "Source bitrate × duration. The actual size may differ slightly"));
             });
         });
         inner.add_space(14.0);
         let ready = self.export_ready();
         inner.allocate_ui_with_layout(vec2(inner_width, 40.0), Layout::right_to_left(Align::Center), |ui| {
-            start = widgets::button_sm(ui, Tone::Light, glyph::SAVE, "Экспортировать", ready).clicked() && ready;
-            if widgets::button_sm(ui, Tone::Ghost, "", "Отмена", true).clicked() {
+            start = widgets::button_sm(ui, Tone::Light, glyph::SAVE, t!("Экспортировать", "Export"), ready).clicked() && ready;
+            if widgets::button_sm(ui, Tone::Ghost, "", t!("Отмена", "Cancel"), true).clicked() {
                 close = true;
             }
         });
@@ -1016,9 +1013,9 @@ impl CutterView {
         let mut changed_container = false;
         let mut changed_codec = false;
         let mut changed_fps = false;
-        form_row(ui, width, label_width, "Контейнер", |ui| changed_container = widgets::combo_sized(ui, "kc_container", &mut container_index, &containers, combo, 34.0, 13.5));
-        form_row(ui, width, label_width, "Кодек", |ui| changed_codec = widgets::combo_sized(ui, "kc_codec", &mut codec_index, &codec_options, combo, 34.0, 13.5));
-        form_row(ui, width, label_width, "Частота кадров", |ui| changed_fps = widgets::combo_sized(ui, "kc_fps", &mut fps_index, &fps_options, combo, 34.0, 13.5));
+        form_row(ui, width, label_width, t!("Контейнер", "Container"), |ui| changed_container = widgets::combo_sized(ui, "kc_container", &mut container_index, &containers, combo, 34.0, 13.5));
+        form_row(ui, width, label_width, t!("Кодек", "Codec"), |ui| changed_codec = widgets::combo_sized(ui, "kc_codec", &mut codec_index, &codec_options, combo, 34.0, 13.5));
+        form_row(ui, width, label_width, t!("Частота кадров", "Frame rate"), |ui| changed_fps = widgets::combo_sized(ui, "kc_fps", &mut fps_index, &fps_options, combo, 34.0, 13.5));
         if changed_container {
             let chosen = Container::ALL[container_index];
             self.format.container = (chosen != source_container).then_some(chosen);
@@ -1036,9 +1033,9 @@ impl CutterView {
         let reencode = self.format.codec.is_some() || self.format.fps.is_some();
         ui.add_space(4.0);
         let hint = if reencode {
-            "Видео будет перекодировано с битрейтом исходника, звук копируется без изменений"
+            t!("Видео будет перекодировано с битрейтом исходника, звук копируется без изменений", "The video will be re-encoded at the source bitrate, the audio is copied unchanged")
         } else {
-            "Видео и звук копируются как есть, без перекодирования и потери качества"
+            t!("Видео и звук копируются как есть, без перекодирования и потери качества", "Video and audio are copied as is, with no re-encoding and no quality loss")
         };
         ui.add(egui::Label::new(widgets::faint(hint)).wrap());
     }
@@ -1069,7 +1066,7 @@ impl CutterView {
         });
         match spawned {
             Ok(_) => self.job = Some(Job { progress, result: rx }),
-            Err(err) => self.finished = Some(Err(format!("Не удалось запустить экспорт: {err}"))),
+            Err(err) => self.finished = Some(Err(tf!("Не удалось запустить экспорт: {err}", "Could not start the export: {err}"))),
         }
     }
 }

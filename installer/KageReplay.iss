@@ -1,7 +1,9 @@
 #define AppName "Kage Replay"
 #define AppExe "KageReplay.exe"
 #define AppGuid "{8C1F4E52-6A3B-4D7E-9F21-5B0C7A4E2D19}"
-#define SetupVersion "1.0.0"
+#ifndef SetupVersion
+  #define SetupVersion "1.0.0"
+#endif
 #ifndef DownloadBase
   #define DownloadBase "https://github.com/chespick-coder/KageReplay/releases/latest/download"
 #endif
@@ -40,13 +42,20 @@ ShowLanguageDialog=no
 SetupLogging=yes
 
 [Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Messages]
+en.SetupWindowTitle=Setup - %1
+en.UninstallAppFullTitle=Uninstall - %1
 ru.SetupWindowTitle=Установка - %1
 ru.UninstallAppFullTitle=Удаление - %1
 
 [CustomMessages]
+en.NoMediaFoundation=This version of Windows has no media components (Media Foundation), and Kage Replay cannot record video and audio without them.%n%nThis happens on Windows N editions. Install the Media Feature Pack: Settings > Apps > Optional features > Add a feature > Media Feature Pack, then restart the computer and run the setup again.
+en.Downloading=Downloading Kage Replay: %1 of %2 MB
+en.DownloadFailed=Could not download Kage Replay. Check your internet connection and run the setup again.%n%n%1
+en.RemoveUserData=Also delete Kage Replay settings, logs and replay cache?%n%nRecorded videos and screenshots will stay in place.
 ru.NoMediaFoundation=В этой версии Windows нет компонентов мультимедиа (Media Foundation), без них Kage Replay не может записывать видео и звук.%n%nТак бывает в выпусках Windows N. Установите «Пакет компонентов мультимедиа»: Параметры > Приложения > Дополнительные компоненты > Добавить компонент > «Пакет компонентов мультимедиа», затем перезагрузите компьютер и запустите установку снова.
 ru.Downloading=Скачивание Kage Replay: %1 из %2 МБ
 ru.DownloadFailed=Не удалось скачать Kage Replay. Проверьте подключение к интернету и запустите установку ещё раз.%n%n%1
@@ -59,12 +68,19 @@ Name: release; KeyFile: "signing\release.pub"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
+#ifdef LocalExe
+Source: "{#LocalExe}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
+#else
 Source: "{tmp}\{#AppExe}"; DestDir: "{app}"; ExternalSize: 25000000; Flags: external ignoreversion
+#endif
 Source: "THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\DirectX\UserGpuPreferences"; ValueType: none; ValueName: "{app}\{#AppExe}"; Flags: dontcreatekey uninsdeletevalue noerror
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -152,7 +168,11 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+#ifdef LocalExe
+  Result := '';
+#else
   Result := DownloadApp;
+#endif
   if Result = '' then
   begin
     AppStopped := AppRunning;

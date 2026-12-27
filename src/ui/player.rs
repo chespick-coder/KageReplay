@@ -36,7 +36,7 @@ pub struct PlayerView {
 const SPEED_WIDTH: f32 = 92.0;
 
 fn speed_label(speed: f64) -> String {
-    format!("{}x", format!("{speed}").replace('.', ","))
+    format!("{}x", format!("{speed}").replace('.', t!(",", ".")))
 }
 
 const SKIP: &str = "\u{E893}";
@@ -302,7 +302,7 @@ impl PlayerView {
         let size = std::fs::metadata(path).map(|m| util::format_bytes(m.len())).unwrap_or_default();
         let mut meta = vec![folder, size];
         if let Some(p) = &self.playback {
-            meta.push(format!("{} · {}×{} · {:.0} к/с{}", p.info.codec, p.info.source_width, p.info.source_height, p.info.fps, if p.hardware() { " · декодирует GPU" } else { "" }));
+            meta.push(tf!("{} · {}×{} · {:.0} к/с{}", "{} · {}×{} · {:.0} fps{}", p.info.codec, p.info.source_width, p.info.source_height, p.info.fps, if p.hardware() { t!(" · декодирует GPU", " · GPU decoding") } else { "" }));
         }
         (name, meta.into_iter().filter(|m| !m.is_empty()).collect::<Vec<_>>().join("  ·  "))
     }
@@ -331,16 +331,16 @@ impl PlayerView {
         let meta_galley = painter.layout_no_wrap(meta, FontId::new(12.5, egui::FontFamily::Proportional), theme::INK_3);
         painter.with_clip_rect(Rect::from_min_max(top.min, pos2(top.right() - 170.0, top.bottom()))).galley(painter.round_pos_to_pixels(top.min + vec2(0.0, 27.0)), meta_galley, theme::INK_3);
         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(top.right() - 170.0, top.top()), top.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        if !self.standalone && widgets::icon_button(&mut buttons, glyph::CLOSE, "Закрыть (Esc)").clicked() {
+        if !self.standalone && widgets::icon_button(&mut buttons, glyph::CLOSE, t!("Закрыть (Esc)", "Close (Esc)")).clicked() {
             self.closing = true;
         }
-        if widgets::icon_button(&mut buttons, glyph::OPEN, "Открыть во внешнем плеере").clicked() {
+        if widgets::icon_button(&mut buttons, glyph::OPEN, t!("Открыть во внешнем плеере", "Open in an external player")).clicked() {
             if let Some(p) = &self.playback {
                 p.pause();
             }
             shell::open_path(&self.path().display().to_string());
         }
-        if widgets::icon_button(&mut buttons, glyph::FOLDER, "Показать в папке").clicked() {
+        if widgets::icon_button(&mut buttons, glyph::FOLDER, t!("Показать в папке", "Show in folder")).clicked() {
             shell::reveal_file(&self.path().display().to_string());
         }
         let video = Rect::from_min_size(pos2(panel.center().x - video_width / 2.0, top.bottom() + 6.0), vec2(video_width, video_height));
@@ -410,7 +410,7 @@ impl PlayerView {
         }
         if let Some(err) = &self.error {
             painter.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, err, FontId::new(15.0, theme::medium()), theme::AMBER);
-            painter.text(rect.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, "Попробуйте открыть файл во внешнем плеере", FontId::new(13.0, egui::FontFamily::Proportional), theme::INK_3);
+            painter.text(rect.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, t!("Попробуйте открыть файл во внешнем плеере", "Try opening the file in an external player"), FontId::new(13.0, egui::FontFamily::Proportional), theme::INK_3);
         } else if self.loading.is_some() || (self.playback.is_some() && !has_frame) {
             let t = ui.input(|i| i.time) as f32;
             for k in 0..3 {
@@ -536,7 +536,7 @@ impl PlayerView {
             if widgets::combo_sized(&mut child, "kp_speed", &mut chosen, &options, SPEED_WIDTH, 28.0, 12.5) {
                 self.set_speed(SPEEDS[chosen]);
             }
-            child.interact(area, Id::new("kp_speed_tip"), Sense::hover()).on_hover_text("Скорость воспроизведения (, и .)");
+            child.interact(area, Id::new("kp_speed_tip"), Sense::hover()).on_hover_text(t!("Скорость воспроизведения (, и .)", "Playback speed (, and .)"));
             right -= SPEED_WIDTH + 6.0;
         }
         if combo_width >= combo_min {
@@ -623,6 +623,6 @@ impl PlayerView {
         fill.set_width(track.width() * level);
         painter.rect_filled(fill, Rounding::same(2.0), theme::INK);
         painter.circle_filled(pos2(fill.right(), track.center().y), 6.0, theme::INK);
-        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Громкость {:.0} %", level * 100.0));
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tf!("Громкость {:.0} %", "Volume {:.0} %", level * 100.0));
     }
 }

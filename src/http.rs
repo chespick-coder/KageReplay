@@ -33,7 +33,7 @@ impl Drop for Handle {
 
 fn offline(stage: &str, error: windows::core::Error) -> anyhow::Error {
     crate::log_warn!("http {stage} failed: {}", error.message());
-    anyhow!("нет соединения с интернетом")
+    anyhow!(t!("нет соединения с интернетом", "no internet connection"))
 }
 
 fn query_number(request: &Handle, info: u32) -> Option<u32> {
@@ -53,7 +53,7 @@ fn query_text(request: &Handle, info: u32) -> Option<String> {
 }
 
 pub fn get(url: &str, headers: &[(&str, &str)], mut progress: impl FnMut(u64, Option<u64>) -> bool) -> Result<Reply> {
-    let rest = url.strip_prefix("https://").ok_or_else(|| anyhow!("поддерживается только https"))?;
+    let rest = url.strip_prefix("https://").ok_or_else(|| anyhow!(t!("поддерживается только https", "only https is supported")))?;
     let (host, path) = match rest.split_once('/') {
         Some((host, path)) => (host, format!("/{path}")),
         None => (rest, "/".to_string()),
@@ -86,7 +86,7 @@ pub fn get(url: &str, headers: &[(&str, &str)], mut progress: impl FnMut(u64, Op
             }
             body.extend_from_slice(&chunk[..read as usize]);
             if !progress(body.len() as u64, total) {
-                bail!("загрузка отменена");
+                bail!(t!("загрузка отменена", "download cancelled"));
             }
         }
         Ok(Reply { status, body, etag })

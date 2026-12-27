@@ -91,6 +91,19 @@ pub fn now_hns() -> i64 {
     qpc_to_hns(qpc_now())
 }
 
+#[cfg(feature = "selftest")]
+pub static SANDBOX: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(feature = "selftest")]
+pub fn sandboxed() -> bool {
+    SANDBOX.get().is_some()
+}
+
+#[cfg(not(feature = "selftest"))]
+pub const fn sandboxed() -> bool {
+    false
+}
+
 pub fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join(APP_ID);
@@ -172,7 +185,7 @@ fn line_template(line: &str) -> String {
 
 fn repeat_note(hidden: u64, sample: &str) -> String {
     let short: String = sample.chars().take(160).collect();
-    format!("(скрыто похожих строк: {hidden}, последняя: {short})")
+    tf!("(скрыто похожих строк: {hidden}, последняя: {short})", "(similar lines hidden: {hidden}, last: {short})")
 }
 
 impl RepeatFilter {
@@ -413,6 +426,7 @@ pub fn file_stamp() -> String {
 pub fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
+        .filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c })
         .collect();
     let trimmed = cleaned.trim().trim_end_matches('.').trim();
@@ -443,13 +457,13 @@ pub fn unique_path(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
 pub fn format_bytes(bytes: u64) -> String {
     let value = bytes as f64;
     if value >= 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.2} ГБ", value / (1024.0 * 1024.0 * 1024.0))
+        tf!("{:.2} ГБ", "{:.2} GB", value / (1024.0 * 1024.0 * 1024.0))
     } else if value >= 1024.0 * 1024.0 {
-        format!("{:.1} МБ", value / (1024.0 * 1024.0))
+        tf!("{:.1} МБ", "{:.1} MB", value / (1024.0 * 1024.0))
     } else if value >= 1024.0 {
-        format!("{:.0} КБ", value / 1024.0)
+        tf!("{:.0} КБ", "{:.0} KB", value / 1024.0)
     } else {
-        format!("{bytes} Б")
+        tf!("{bytes} Б", "{bytes} B")
     }
 }
 
@@ -534,7 +548,7 @@ mod tests {
         let (write, notes) = filter.admit("WARN frame 1 lost", start + REPEAT_WINDOW);
         assert!(write);
         assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("скрыто похожих строк: 1,"));
+        assert!(notes[0].contains(t!("скрыто похожих строк: 1,", "similar lines hidden: 1,")));
     }
 
     #[test]

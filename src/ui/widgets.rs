@@ -593,7 +593,7 @@ pub fn sparkline(ui: &mut Ui, data: &VecDeque<(f64, f64)>, target: f64, height: 
         painter.circle_filled(*last, 3.5, theme::ACCENT);
     }
     if let Some(last) = data.back() {
-        response.on_hover_text(format!("Уникальные кадры: {:.1}/с\nВ файл: {:.1}/с\nЦель: {:.2}", last.0, last.1, target));
+        response.on_hover_text(tf!("Записано без потерь: {:.1}/с\nВ файл: {:.1}/с\nЦель: {:.2}\nГрафик проседает, только если запись теряет кадры", "Recorded without loss: {:.1}/s\nTo file: {:.1}/s\nTarget: {:.2}\nThe graph dips only when the recording loses frames", last.0, last.1, target));
     }
 }
 

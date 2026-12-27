@@ -4,12 +4,15 @@ pub mod overlay;
 mod diagnostics;
 mod remote;
 mod settings;
+mod passive;
 mod player;
 mod cutter;
 mod theme;
 mod thumbs;
 mod updates;
 mod video_gl;
+#[cfg(feature = "selftest")]
+pub mod torture;
 mod widgets;
 
 use std::collections::HashMap;
@@ -22,6 +25,7 @@ use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Margin, Pos2, Rect,
 use eframe::epaint::{Mesh, Shadow};
 
 use crate::config::{AppConfig, Hotkey, HotkeyAction};
+use crate::i18n::{self, Language};
 use crate::ipc::{DaemonStatus, DeviceList};
 use crate::util::{self, WideString};
 use remote::{Outgoing, Remote};
@@ -162,6 +166,10 @@ pub struct Frame<'a> {
     pub meters: &'a HashMap<String, Meter>,
 }
 
+pub fn shown(text: &str) -> String {
+    i18n::localize(i18n::current(), text)
+}
+
 fn reduced_motion() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
     let mut enabled = windows::core::BOOL(1);
@@ -248,7 +256,7 @@ pub fn run(start_page: Option<&str>, play: Option<PathBuf>) {
     }));
     if let Err(err) = result {
         crate::log_error!("ui failed: {err}");
-        let text = WideString::new(&format!("Не удалось открыть окно Kage Replay: {err}"));
+        let text = WideString::new(&tf!("Не удалось открыть окно Kage Replay: {err}", "Could not open the Kage Replay window: {err}"));
         let caption = WideString::new(util::APP_NAME);
         unsafe {
             windows::Win32::UI::WindowsAndMessaging::MessageBoxW(None, text.pcwstr(), caption.pcwstr(), windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR);
@@ -321,6 +329,10 @@ pub fn run_player(path: PathBuf) {
 
 pub fn pick_folder() -> Receiver<Option<PathBuf>> {
     let (tx, rx) = crossbeam_channel::bounded(1);
+    if util::sandboxed() {
+        let _ = tx.send(None);
+        return rx;
+    }
     std::thread::spawn(move || {
         use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
         use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
@@ -329,7 +341,7 @@ pub fn pick_folder() -> Receiver<Option<PathBuf>> {
             (|| -> windows::core::Result<Option<PathBuf>> {
                 let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
                 dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-                let title = WideString::new("Выберите папку");
+                let title = WideString::new(t!("Выберите папку", "Choose a folder"));
                 dialog.SetTitle(title.pcwstr())?;
                 if dialog.Show(None).is_err() {
                     return Ok(None);
@@ -370,7 +382,10 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let reduced = reduced_motion();
         theme::install(&cc.egui_ctx, reduced);
-        let remote = Remote::start(cc.egui_ctx.clone());
+        Self::with_remote(&cc.egui_ctx, Remote::start(cc.egui_ctx.clone()), reduced)
+    }
+
+    fn with_remote(ctx: &egui::Context, remote: Remote, reduced: bool) -> Self {
         Self {
             remote,
             page: Page::Dashboard,
@@ -386,7 +401,7 @@ impl App {
             reduced_motion: reduced,
             page_epoch: 0.0,
             last_settings: Page::Video,
-            thumbs: thumbs::Thumbs::new(cc.egui_ctx.clone()),
+            thumbs: thumbs::Thumbs::new(ctx.clone()),
             meters: HashMap::new(),
             pointer: pos2(0.5, 0.5),
             scrolled: 0.0,
@@ -412,6 +427,7 @@ impl App {
             return;
         }
         crate::util::set_log_dir(config.general.cache_dir().join("logs"));
+        i18n::set(config.general.language);
         let clean = match (&self.draft, &self.base) {
             (Some(d), Some((b, _))) => d == b,
             _ => true,
@@ -429,6 +445,20 @@ impl App {
             }
         }
         self.base = Some((config, revision));
+    }
+
+    fn switch_language(&mut self, language: Language) {
+        let Some((base, _)) = self.base.as_mut() else { return };
+        if base.general.language == language {
+            return;
+        }
+        i18n::set(language);
+        base.use_language(language);
+        if let Some(draft) = self.draft.as_mut() {
+            draft.use_language(language);
+        }
+        self.rename = None;
+        self.remote.send(Outgoing::SetConfig(Box::new(base.clone())));
     }
 
     fn fork_builtin_edits(&mut self) {
@@ -451,7 +481,7 @@ impl App {
             draft.active_profile += 1;
         }
         self.editing = insert_at;
-        self.flash(format!("Встроенный профиль не меняется, изменения сохранены в «{name}»"), false);
+        self.flash(tf!("Встроенный профиль не меняется, изменения сохранены в «{name}»", "The built-in profile cannot be changed, your changes are saved in “{name}”"), false);
     }
 
     fn revert_draft(&mut self) {
@@ -486,7 +516,7 @@ impl App {
     }
 
     pub fn open_cutter(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let Some(dir) = self.base.as_ref().map(|(c, _)| c.general.output_dir.join(crate::engine::cut::EXPORT_FOLDER)) else { return };
+        let Some(dir) = self.base.as_ref().map(|(c, _)| c.general.export_dir()) else { return };
         self.player = None;
         self.cutter = Some(cutter::CutterView::new(ctx, path, dir, self.player_volume));
     }
@@ -525,7 +555,7 @@ impl App {
                 if let Some(vk) = egui_key_to_vk(key) {
                     let is_function = (0x70..=0x87).contains(&vk);
                     if !is_function && !modifiers.ctrl && !modifiers.alt && !modifiers.shift {
-                        self.flash("Добавьте Ctrl, Alt или Shift: одиночные клавиши мешают играм", true);
+                        self.flash(t!("Добавьте Ctrl, Alt или Shift: одиночные клавиши мешают играм", "Add Ctrl, Alt or Shift: single keys get in the way in games"), true);
                         continue;
                     }
                     let hotkey = Hotkey { vk, ctrl: modifiers.ctrl, alt: modifiers.alt, shift: modifiers.shift, win: false };
@@ -564,7 +594,7 @@ impl App {
         let mut moving = false;
         for (name, peak) in levels {
             let target = widgets::level_to_fraction(*peak);
-            let meter = self.meters.entry(name.clone()).or_default();
+            let meter = self.meters.entry(shown(name)).or_default();
             let k = if target > meter.level { attack } else { release };
             meter.level += (target - meter.level) * k;
             if meter.level >= meter.peak {
@@ -575,7 +605,7 @@ impl App {
             }
             moving |= meter.level > 0.002 || (target - meter.level).abs() > 0.002 || meter.peak > meter.level + 0.002;
         }
-        self.meters.retain(|name, _| levels.iter().any(|(n, _)| n == name));
+        self.meters.retain(|name, _| levels.iter().any(|(n, _)| &shown(n) == name));
         if moving {
             let focused = ctx.input(|i| i.focused);
             ctx.request_repaint_after(Duration::from_millis(if focused { 33 } else { 100 }));
@@ -662,10 +692,10 @@ impl App {
                         _ => Section::Settings,
                     };
                     let options = [
-                        (Section::Home, "Главная".to_string()),
-                        (Section::Clips, "Клипы".to_string()),
-                        (Section::Settings, "Настройки".to_string()),
-                        (Section::Diagnostics, "Диагностика".to_string()),
+                        (Section::Home, t!("Главная", "Home").to_string()),
+                        (Section::Clips, t!("Клипы", "Clips").to_string()),
+                        (Section::Settings, t!("Настройки", "Settings").to_string()),
+                        (Section::Diagnostics, t!("Диагностика", "Diagnostics").to_string()),
                     ];
                     if widgets::segmented(ui, "main_nav", &mut section, &options, widgets::SegStyle::Nav) {
                         let page = match section {
@@ -681,12 +711,12 @@ impl App {
                         let buffer = engine.map(|e| e.buffer_active).unwrap_or(false);
                         let can_save = buffer && engine.map(|e| e.buffered_seconds > 0.5).unwrap_or(false);
                         let hint = self.base.as_ref().map(|(c, _)| c.hotkeys.get(HotkeyAction::SaveReplay)).filter(|h| h.is_set()).map(|h| h.label()).unwrap_or_default();
-                        let response = widgets::button_sm(ui, widgets::Tone::Light, glyph::SAVE, "Сохранить повтор", can_save);
+                        let response = widgets::button_sm(ui, widgets::Tone::Light, glyph::SAVE, t!("Сохранить повтор", "Save replay"), can_save);
                         if response.clicked() {
                             self.remote.command(crate::ipc::Command::SaveReplay(None));
                         }
                         if !hint.is_empty() {
-                            response.on_hover_text(format!("В игре: {hint}"));
+                            response.on_hover_text(tf!("В игре: {hint}", "In game: {hint}"));
                         }
                         ui.add_space(6.0);
                         status_chip(ui, frame);
@@ -715,14 +745,14 @@ impl App {
                             widgets::paint_status_dot(ui, dot.center(), theme::ACCENT, false);
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
-                                ui.label(widgets::medium("Есть неприменённые изменения", 14.5));
-                                ui.label(widgets::faint("Захват перезапустится, буфер начнётся заново"));
+                                ui.label(widgets::medium(t!("Есть неприменённые изменения", "There are unapplied changes"), 14.5));
+                                ui.label(widgets::faint(t!("Захват перезапустится, буфер начнётся заново", "Capture will restart and the buffer will start over")));
                             });
                             ui.add_space(18.0);
-                            if widgets::button_sm(ui, widgets::Tone::Ghost, "", "Отменить", true).clicked() {
+                            if widgets::button_sm(ui, widgets::Tone::Ghost, "", t!("Отменить", "Cancel"), true).clicked() {
                                 self.revert_draft();
                             }
-                            if widgets::button_sm(ui, widgets::Tone::Light, glyph::CHECK, "Применить", true).clicked() {
+                            if widgets::button_sm(ui, widgets::Tone::Light, glyph::CHECK, t!("Применить", "Apply"), true).clicked() {
                                 if let Some(d) = self.draft.clone() {
                                     self.remote.send(Outgoing::SetConfig(Box::new(d)));
                                 }
@@ -766,17 +796,26 @@ impl App {
     fn settings_nav(&mut self, ui: &mut egui::Ui) {
         let mut page = self.page;
         let options = [
-            (Page::Video, "Видео".to_string()),
-            (Page::Audio, "Звук".to_string()),
-            (Page::Replay, "Повторы и запись".to_string()),
-            (Page::Hotkeys, "Клавиши".to_string()),
-            (Page::Profiles, "Профили".to_string()),
-            (Page::General, "Общие".to_string()),
+            (Page::Video, t!("Видео", "Video").to_string()),
+            (Page::Audio, t!("Звук", "Audio").to_string()),
+            (Page::Replay, t!("Повторы и запись", "Replays and recording").to_string()),
+            (Page::Hotkeys, t!("Клавиши", "Hotkeys").to_string()),
+            (Page::Profiles, t!("Профили", "Profiles").to_string()),
+            (Page::General, t!("Общие", "General").to_string()),
         ];
-        if widgets::segmented(ui, "settings_nav", &mut page, &options, widgets::SegStyle::Solid) {
-            let ctx = ui.ctx().clone();
-            self.set_page(&ctx, page);
-        }
+        let mut language = i18n::current();
+        ui.horizontal(|ui| {
+            if widgets::segmented(ui, "settings_nav", &mut page, &options, widgets::SegStyle::Solid) {
+                let ctx = ui.ctx().clone();
+                self.set_page(&ctx, page);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let languages = [(Language::En, "EN".to_string()), (Language::Ru, "RU".to_string())];
+                if widgets::segmented(ui, "language_switch", &mut language, &languages, widgets::SegStyle::Solid) {
+                    self.switch_language(language);
+                }
+            });
+        });
         ui.add_space(26.0);
     }
 }
@@ -786,13 +825,13 @@ fn status_chip(ui: &mut egui::Ui, frame: &Frame<'_>) {
     let recording = engine.map(|e| e.recording.active).unwrap_or(false);
     let buffer = engine.map(|e| e.buffer_active).unwrap_or(false);
     let (color, live, text) = if !frame.connected {
-        (theme::AMBER, false, "Подключение…".to_string())
+        (theme::AMBER, false, t!("Подключение…", "Connecting…").to_string())
     } else if recording {
-        (theme::REC, true, format!("Запись {}", util::format_duration(engine.map(|e| e.recording.elapsed_sec).unwrap_or(0.0))))
+        (theme::REC, true, tf!("Запись {}", "Recording {}", util::format_duration(engine.map(|e| e.recording.elapsed_sec).unwrap_or(0.0))))
     } else if buffer {
-        (theme::LIVE, true, format!("Буфер {}", util::format_duration(engine.map(|e| e.buffered_seconds).unwrap_or(0.0))))
+        (theme::LIVE, true, tf!("Буфер {}", "Buffer {}", util::format_duration(engine.map(|e| e.buffered_seconds).unwrap_or(0.0))))
     } else {
-        (theme::INK_4, false, "Захват выключен".to_string())
+        (theme::INK_4, false, t!("Захват выключен", "Capture is off").to_string())
     };
     let galley = ui.painter().layout_no_wrap(text, egui::FontId::new(13.0, theme::medium()), theme::INK_2);
     let size = vec2(galley.size().x + 44.0, 36.0);
@@ -829,6 +868,12 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+
+impl App {
+    fn draw(&mut self, ctx: &egui::Context) {
         let (status, devices, devices_loading, history, connected, config, saved_ok, remote_error, levels) = {
             let s = self.remote.state.lock();
             (s.status.clone(), s.devices.clone(), s.devices_loading, s.fps_history.clone(), s.connected, s.config.clone(), s.saved_ok, s.last_error.clone(), s.levels.clone())
@@ -860,7 +905,7 @@ impl eframe::App for App {
         }
         if let Some(t) = saved_ok {
             if t.elapsed() < Duration::from_millis(600) && self.flash.as_ref().map(|f| f.1 < t).unwrap_or(true) {
-                self.flash("Настройки применены", false);
+                self.flash(t!("Настройки применены", "Settings applied"), false);
             }
         }
         self.poll_folder_pick();
@@ -889,7 +934,7 @@ impl eframe::App for App {
                     ui.add_space(ui.available_height() * 0.36);
                     ui.spinner();
                     ui.add_space(8.0);
-                    ui.label(widgets::strong("Запускаем службу Kage Replay…", 18.0));
+                    ui.label(widgets::strong(t!("Запускаем службу Kage Replay…", "Starting the Kage Replay service…"), 18.0));
                     if let Some(err) = &remote_error {
                         ui.label(widgets::faint(err));
                     }

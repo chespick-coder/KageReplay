@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::i18n::{self, Language};
 use crate::util;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,9 +86,9 @@ impl RateControl {
 
     pub fn label(self) -> &'static str {
         match self {
-            RateControl::Cbr => "CBR - постоянный битрейт",
-            RateControl::Vbr => "VBR - переменный битрейт",
-            RateControl::Quality => "CQ - постоянное качество",
+            RateControl::Cbr => t!("CBR - постоянный битрейт", "CBR - constant bitrate"),
+            RateControl::Vbr => t!("VBR - переменный битрейт", "VBR - variable bitrate"),
+            RateControl::Quality => t!("CQ - постоянное качество", "CQ - constant quality"),
         }
     }
 }
@@ -115,7 +116,7 @@ pub enum CaptureBackend {
 impl CaptureBackend {
     pub fn label(self) -> &'static str {
         match self {
-            CaptureBackend::Auto => "Автоматически",
+            CaptureBackend::Auto => t!("Автоматически", "Automatic"),
             CaptureBackend::DesktopDuplication => "DXGI Desktop Duplication",
             CaptureBackend::GraphicsCapture => "Windows Graphics Capture",
         }
@@ -134,9 +135,9 @@ impl VideoSource {
             VideoSource::Monitor { name, .. } => name.clone(),
             VideoSource::Window { exe, title } => {
                 if title.is_empty() {
-                    format!("Окно: {exe}")
+                    tf!("Окно: {exe}", "Window: {exe}")
                 } else {
-                    format!("Окно: {title} ({exe})")
+                    tf!("Окно: {title} ({exe})", "Window: {title} ({exe})")
                 }
             }
         }
@@ -166,7 +167,7 @@ pub struct VideoSettings {
 impl Default for VideoSettings {
     fn default() -> Self {
         Self {
-            sources: vec![VideoSource::Monitor { id: "primary".into(), name: "Основной монитор".into() }],
+            sources: vec![VideoSource::Monitor { id: "primary".into(), name: t!("Основной монитор", "Primary monitor").into() }],
             codec: Codec::H264,
             encoder: EncoderPreference::Auto,
             rate_control: RateControl::Cbr,
@@ -295,7 +296,7 @@ impl AudioSource {
             enabled: true,
             kind: AudioSourceKind::Output,
             device_id: "default".into(),
-            name: "Звук системы".into(),
+            name: t!("Звук системы", "System audio").into(),
             process_exe: String::new(),
             volume: 0.9,
             tracks: 0b001,
@@ -309,7 +310,7 @@ impl AudioSource {
             enabled: true,
             kind: AudioSourceKind::Input,
             device_id: "default".into(),
-            name: "Микрофон".into(),
+            name: t!("Микрофон", "Microphone").into(),
             process_exe: String::new(),
             volume: 1.2,
             tracks: 0b001,
@@ -337,12 +338,12 @@ impl Default for AudioSettings {
             sources: vec![AudioSource::default_output(), AudioSource::default_input()],
             bitrate_kbps: 320,
             track_names: vec![
-                "Общий микс".into(),
-                "Звук системы".into(),
-                "Микрофон".into(),
-                "Дорожка 4".into(),
-                "Дорожка 5".into(),
-                "Дорожка 6".into(),
+                t!("Общий микс", "Full mix").into(),
+                t!("Звук системы", "System audio").into(),
+                t!("Микрофон", "Microphone").into(),
+                t!("Дорожка 4", "Track 4").into(),
+                t!("Дорожка 5", "Track 5").into(),
+                t!("Дорожка 6", "Track 6").into(),
             ],
             default_track: 0,
         }
@@ -375,9 +376,9 @@ pub enum BufferActivation {
 impl BufferActivation {
     pub fn label(self) -> &'static str {
         match self {
-            BufferActivation::Always => "Всегда",
-            BufferActivation::GamesOnly => "Только во время игр",
-            BufferActivation::Manual => "Вручную",
+            BufferActivation::Always => t!("Всегда", "Always"),
+            BufferActivation::GamesOnly => t!("Только во время игр", "Only while gaming"),
+            BufferActivation::Manual => t!("Вручную", "Manually"),
         }
     }
 }
@@ -431,7 +432,7 @@ pub const BUILTIN_PROFILE: &str = "Встроенный";
 
 impl Default for Profile {
     fn default() -> Self {
-        Profile::named("Мой профиль")
+        Profile::named(t!("Мой профиль", "My profile"))
     }
 }
 
@@ -448,7 +449,22 @@ impl Profile {
     }
 
     pub fn builtin() -> Self {
-        Self { builtin: true, ..Profile::named(BUILTIN_PROFILE) }
+        Self { builtin: true, ..Profile::named(t!("Встроенный", "Built-in")) }
+    }
+
+    pub fn localize(&mut self, language: Language) {
+        self.name = i18n::localize(language, &self.name);
+        for source in &mut self.video.sources {
+            if let VideoSource::Monitor { name, .. } = source {
+                *name = i18n::localize(language, name);
+            }
+        }
+        for source in &mut self.audio.sources {
+            source.name = i18n::localize(language, &source.name);
+        }
+        for name in &mut self.audio.track_names {
+            *name = i18n::localize(language, name);
+        }
     }
 
     pub fn custom_copy(&self, name: String) -> Self {
@@ -490,7 +506,7 @@ impl Hotkey {
 
     pub fn label(&self) -> String {
         if !self.is_set() {
-            return "Не назначено".into();
+            return t!("Не назначено", "Not set").into();
         }
         let mut parts = Vec::new();
         if self.ctrl {
@@ -536,14 +552,14 @@ impl HotkeyAction {
 
     pub fn label(self) -> &'static str {
         match self {
-            HotkeyAction::SaveReplay => "Сохранить повтор",
-            HotkeyAction::SaveShortReplay => "Сохранить короткий клип",
-            HotkeyAction::ToggleRecording => "Начать / остановить запись",
-            HotkeyAction::ToggleBuffer => "Включить / выключить буфер",
-            HotkeyAction::Screenshot => "Скриншот",
-            HotkeyAction::NextProfile => "Следующий профиль",
-            HotkeyAction::Overlay => "Открыть оверлей",
-            HotkeyAction::StatsHud => "Показать FPS, CPU, GPU и RAM",
+            HotkeyAction::SaveReplay => t!("Сохранить повтор", "Save replay"),
+            HotkeyAction::SaveShortReplay => t!("Сохранить короткий клип", "Save short clip"),
+            HotkeyAction::ToggleRecording => t!("Начать / остановить запись", "Start / stop recording"),
+            HotkeyAction::ToggleBuffer => t!("Включить / выключить буфер", "Turn buffer on / off"),
+            HotkeyAction::Screenshot => t!("Скриншот", "Screenshot"),
+            HotkeyAction::NextProfile => t!("Следующий профиль", "Next profile"),
+            HotkeyAction::Overlay => t!("Открыть оверлей", "Open overlay"),
+            HotkeyAction::StatsHud => t!("Показать FPS, CPU, GPU и RAM", "Show FPS, CPU, GPU and RAM"),
         }
     }
 
@@ -612,9 +628,9 @@ pub enum ProcessPriority {
 impl ProcessPriority {
     pub fn label(self) -> &'static str {
         match self {
-            ProcessPriority::Normal => "Обычный",
-            ProcessPriority::AboveNormal => "Выше среднего",
-            ProcessPriority::High => "Высокий",
+            ProcessPriority::Normal => t!("Обычный", "Normal"),
+            ProcessPriority::AboveNormal => t!("Выше среднего", "Above normal"),
+            ProcessPriority::High => t!("Высокий", "High"),
         }
     }
 }
@@ -622,6 +638,8 @@ impl ProcessPriority {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralSettings {
+    #[serde(default = "language_before_choice")]
+    pub language: Language,
     pub autostart: bool,
     pub output_dir: PathBuf,
     pub organize_by_app: bool,
@@ -640,7 +658,30 @@ fn default_cache_gb() -> u32 {
     1
 }
 
-pub const BACKUP_FOLDER: &str = "Запаска";
+pub const BACKUP_FOLDERS: [&str; 2] = ["Запаска", "Backup"];
+pub const EXPORT_FOLDERS: [&str; 2] = ["Экспорт", "Export"];
+
+fn existing_or_preferred(parent: &std::path::Path, [ru, en]: [&'static str; 2]) -> PathBuf {
+    let preferred = parent.join(i18n::current().pick(ru, en));
+    let other = parent.join(i18n::current().pick(en, ru));
+    if !preferred.exists() && other.exists() {
+        other
+    } else {
+        preferred
+    }
+}
+
+fn language_before_choice() -> Language {
+    Language::BEFORE_CHOICE_EXISTED
+}
+
+fn saved_language(text: &str) -> Language {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|config| config.pointer("/general/language").cloned())
+        .and_then(|language| serde_json::from_value(language).ok())
+        .unwrap_or(Language::BEFORE_CHOICE_EXISTED)
+}
 
 impl GeneralSettings {
     pub fn cache_dir(&self) -> PathBuf {
@@ -648,7 +689,11 @@ impl GeneralSettings {
     }
 
     pub fn backup_dir(&self) -> PathBuf {
-        self.output_dir.join(BACKUP_FOLDER)
+        existing_or_preferred(&self.output_dir, BACKUP_FOLDERS)
+    }
+
+    pub fn export_dir(&self) -> PathBuf {
+        existing_or_preferred(&self.output_dir, EXPORT_FOLDERS)
     }
 
     pub fn backup_for(&self, dir: &std::path::Path) -> PathBuf {
@@ -662,6 +707,7 @@ impl GeneralSettings {
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             autostart: true,
             output_dir: util::default_videos_dir(),
             organize_by_app: true,
@@ -761,6 +807,14 @@ impl AppConfig {
         util::app_data_dir().join("config.json")
     }
 
+    pub fn load_language() {
+        i18n::set(match std::fs::read(Self::path()) {
+            Ok(bytes) => saved_language(&String::from_utf8_lossy(&bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Language::default(),
+            Err(_) => Language::BEFORE_CHOICE_EXISTED,
+        });
+    }
+
     pub fn load() -> Self {
         let path = Self::path();
         let mut attempt = 0;
@@ -775,13 +829,16 @@ impl AppConfig {
                 }
                 Err(err) => {
                     crate::log_error!("config unreadable, using defaults without overwriting it: {err}");
-                    return AppConfig { first_run_done: true, ..AppConfig::default() };
+                    let mut config = AppConfig { first_run_done: true, ..AppConfig::default() };
+                    config.use_language(i18n::current());
+                    return config;
                 }
             }
         };
         let text = String::from_utf8_lossy(&bytes);
         match serde_json::from_str::<AppConfig>(&text) {
             Ok(mut config) => {
+                config.general.language = saved_language(&text);
                 let loaded = config.clone();
                 config.normalize();
                 if config != loaded {
@@ -792,6 +849,7 @@ impl AppConfig {
             Err(err) => {
                 let _ = std::fs::copy(&path, path.with_extension("broken.json"));
                 let mut config = salvage(&text).unwrap_or_else(|| AppConfig { first_run_done: true, ..AppConfig::default() });
+                config.general.language = saved_language(&text);
                 crate::log_warn!("config parse failed ({err}), kept every readable setting");
                 config.normalize();
                 let _ = config.save();
@@ -814,11 +872,13 @@ impl AppConfig {
     }
 
     pub fn next_custom_name(&self) -> String {
-        (1..).map(|n| format!("Мой профиль {n}")).find(|name| !self.profiles.iter().any(|p| &p.name == name)).unwrap_or_default()
+        let prefix = self.general.language.pick("Мой профиль", "My profile");
+        (1..).map(|n| format!("{prefix} {n}")).find(|name| !self.profiles.iter().any(|p| &p.name == name)).unwrap_or_default()
     }
 
     fn ensure_builtin(&mut self) {
-        let builtin = Profile::builtin();
+        let mut builtin = Profile::builtin();
+        builtin.localize(self.general.language);
         let migrating = !self.profiles.iter().any(|p| p.builtin);
         let active = self.active_profile;
         let mut active_is_builtin = self.profiles.get(active).is_none_or(|p| p.builtin);
@@ -839,7 +899,7 @@ impl AppConfig {
         self.profiles = vec![builtin];
         for mut profile in custom {
             let name = profile.name.trim();
-            if name.is_empty() || name == BUILTIN_PROFILE || self.profiles.iter().any(|p| p.name == name) {
+            if name.is_empty() || i18n::is_standard(name, BUILTIN_PROFILE) || self.profiles.iter().any(|p| p.name == name) {
                 profile.name = self.next_custom_name();
             }
             self.profiles.push(profile);
@@ -847,7 +907,15 @@ impl AppConfig {
         self.active_profile = if active_is_builtin { 0 } else { custom_active.unwrap_or(0) };
     }
 
+    pub fn use_language(&mut self, language: Language) {
+        self.general.language = language;
+        for profile in &mut self.profiles {
+            profile.localize(language);
+        }
+    }
+
     pub fn normalize(&mut self) {
+        self.use_language(self.general.language);
         self.ensure_builtin();
         let g = &mut self.general;
         if g.output_dir.as_os_str().is_empty() {
@@ -899,14 +967,14 @@ impl AppConfig {
                 *fps = (*fps).clamp(1, 360);
             }
             if v.sources.is_empty() {
-                v.sources.push(VideoSource::Monitor { id: "primary".into(), name: "Основной монитор".into() });
+                v.sources.push(VideoSource::Monitor { id: "primary".into(), name: t!("Основной монитор", "Primary monitor").into() });
             }
             let a = &mut profile.audio;
             if !matches!(a.bitrate_kbps, 96 | 128 | 160 | 192 | 256 | 320) {
                 a.bitrate_kbps = 192;
             }
             while a.track_names.len() < MAX_AUDIO_TRACKS {
-                a.track_names.push(format!("Дорожка {}", a.track_names.len() + 1));
+                a.track_names.push(tf!("Дорожка {}", "Track {}", a.track_names.len() + 1));
             }
             a.default_track = a.default_track.min(a.track_count().saturating_sub(1));
             for s in &mut a.sources {
@@ -931,12 +999,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn updated_users_keep_russian_and_new_ones_get_english() {
+        assert_eq!(AppConfig::default().general.language, Language::En);
+        assert_eq!(saved_language(r#"{ "general": { "autostart": true } }"#), Language::Ru);
+        assert_eq!(saved_language("{}"), Language::Ru);
+        assert_eq!(saved_language("not json"), Language::Ru);
+        assert_eq!(saved_language(r#"{ "general": { "language": "En" } }"#), Language::En);
+    }
+
+    #[test]
+    fn language_change_touches_only_standard_names() {
+        let mut config = AppConfig::default();
+        config.general.language = Language::Ru;
+        config.profiles.push(Profile::named("Стрим"));
+        config.profiles.push(Profile::named("My profile 1"));
+        config.profiles[1].audio.track_names[3] = "Гитара".into();
+        config.active_profile = 1;
+        config.normalize();
+        let russian = config.clone();
+        assert_eq!(config.profiles[0].name, "Встроенный");
+        assert_eq!(config.profiles[2].name, "Мой профиль 1");
+        config.use_language(Language::En);
+        config.normalize();
+        assert_eq!(config.profiles[0].name, "Built-in");
+        assert_eq!(config.profiles[1].name, "Стрим");
+        assert_eq!(config.profiles[1].audio.track_names[3], "Гитара");
+        assert_eq!(config.profiles[1].audio.sources[1].name, "Microphone");
+        assert_eq!(config.active_profile, 1);
+        config.use_language(Language::Ru);
+        assert_eq!(config, russian);
+    }
+
+    #[test]
     fn partial_config_keeps_known_values() {
         let text = r#"{ "general": { "max_cache_gb": 7 }, "profiles": [ { "name": "Игры", "video": { "bitrate_kbps": 25000 }, "audio": { "sources": [ { "name": "Микрофон" } ] } } ] }"#;
         let mut config: AppConfig = serde_json::from_str(text).expect("partial config must parse");
         config.normalize();
         assert_eq!(config.general.max_cache_gb, 7);
-        assert_eq!(config.profiles[0], Profile::builtin());
+        let mut builtin = Profile::builtin();
+        builtin.localize(Language::Ru);
+        assert_eq!(config.general.language, Language::Ru);
+        assert_eq!(config.profiles[0], builtin);
         assert_eq!(config.profiles[1].name, "Игры");
         assert_eq!(config.profiles[1].video.bitrate_kbps, 25000);
         assert_eq!(config.profiles[1].audio.sources[0].name, "Микрофон");
@@ -988,7 +1091,7 @@ mod tests {
         tampered.profiles.push(Profile { name: BUILTIN_PROFILE.into(), ..Profile::named("x") });
         tampered.normalize();
         assert_eq!(tampered.profiles[0], Profile::builtin());
-        assert_eq!(tampered.profiles[1].name, "Мой профиль 1");
+        assert_eq!(tampered.profiles[1].name, "My profile 1");
         assert_eq!(tampered.active_profile, 0);
 
         let mut changed = AppConfig::default();

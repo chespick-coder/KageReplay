@@ -3,6 +3,7 @@ use eframe::egui::{self, pos2, vec2, Color32, Id, Margin, Rect, RichText, Roundi
 use super::widgets::{self, glyph, Tone};
 use super::{theme, App};
 use crate::engine::playback;
+use crate::i18n;
 use crate::ipc::{Command, DaemonStatus};
 use crate::update::{self, Download, DownloadStage, Release, CURRENT_VERSION};
 use crate::util;
@@ -11,7 +12,6 @@ const PROMPT_WIDTH: f32 = 540.0;
 
 pub struct Prompt {
     release: Release,
-    notes: String,
     notes_open: bool,
     download: Option<Download>,
     opened_at: f64,
@@ -20,8 +20,7 @@ pub struct Prompt {
 
 impl Prompt {
     fn new(release: Release) -> Self {
-        let notes = update::readable_notes(&release.notes);
-        Self { release, notes, notes_open: false, download: None, opened_at: 0.0, height: 0.0 }
+        Self { release, notes_open: false, download: None, opened_at: 0.0, height: 0.0 }
     }
 }
 
@@ -38,6 +37,13 @@ impl App {
             return;
         }
         self.update_prompt = Some(Prompt::new(release));
+    }
+}
+
+#[cfg(feature = "selftest")]
+impl App {
+    pub fn open_update_with_notes(&mut self, release: Release) {
+        self.update_prompt = Some(Prompt { notes_open: true, ..Prompt::new(release) });
     }
 }
 
@@ -61,7 +67,7 @@ pub fn watch(app: &mut App, ctx: &egui::Context, status: Option<&DaemonStatus>) 
             match (&state.available, &state.error) {
                 (Some(release), _) => app.open_update(release.clone()),
                 (None, Some(error)) => app.flash(error.clone(), true),
-                (None, None) => app.flash("Последняя версия уже установлена", false),
+                (None, None) => app.flash(t!("Последняя версия уже установлена", "You already have the latest version"), false),
             }
         }
     }
@@ -100,21 +106,22 @@ pub fn show_prompt(app: &mut App, ctx: &egui::Context) {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let card = widgets::framed(&mut child, 22.0, Color32::from_rgb(14, 14, 14), Some(theme::LINE_2), Margin::same(26.0), |ui| {
             ui.set_width(PROMPT_WIDTH - 52.0);
-            widgets::caps(ui, "Обновление");
+            widgets::caps(ui, t!("Обновление", "Update"));
             ui.add_space(4.0);
-            ui.label(widgets::strong(format!("Вышло новое обновление v{}", prompt.release.version), 22.0));
+            ui.label(widgets::strong(tf!("Вышло новое обновление v{}", "New update v{} is out", prompt.release.version), 22.0));
             ui.add_space(2.0);
-            let mut meta = format!("Сейчас установлена версия {CURRENT_VERSION}");
+            let mut meta = tf!("Сейчас установлена версия {CURRENT_VERSION}", "Version {CURRENT_VERSION} is installed now");
             if prompt.release.asset_size > 0 {
-                meta.push_str(&format!("  ·  установщик {}", util::format_bytes(prompt.release.asset_size)));
+                meta.push_str(&tf!("  ·  установщик {}", "  ·  installer {}", util::format_bytes(prompt.release.asset_size)));
             }
             ui.label(widgets::faint(meta));
             if prompt.notes_open {
                 ui.add_space(14.0);
                 widgets::framed(ui, 14.0, theme::white(6), Some(theme::LINE), Margin::symmetric(16.0, 12.0), |ui| {
                     ui.set_width(ui.available_width());
+                    let notes = update::readable_notes(&update::notes_in(i18n::current(), &prompt.release.notes));
                     egui::ScrollArea::vertical().max_height((screen.height() - 300.0).max(160.0)).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                        let text = if prompt.notes.is_empty() { "Описание к этой версии не добавлено." } else { prompt.notes.as_str() };
+                        let text = if notes.is_empty() { t!("Описание к этой версии не добавлено.", "No description was added for this version.") } else { notes.as_str() };
                         ui.add(egui::Label::new(RichText::new(text).size(14.0).color(theme::INK_2)).wrap());
                     });
                 });
@@ -126,36 +133,36 @@ pub fn show_prompt(app: &mut App, ctx: &egui::Context) {
                         let fraction = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
                         widgets::progress(ui, fraction, theme::ACCENT, 6.0);
                         ui.add_space(6.0);
-                        let size = if *total > 0 { format!("{} из {}", util::format_bytes(*done), util::format_bytes(*total)) } else { util::format_bytes(*done) };
-                        ui.label(widgets::faint(format!("Скачивание  ·  {size}")));
+                        let size = if *total > 0 { tf!("{} из {}", "{} of {}", util::format_bytes(*done), util::format_bytes(*total)) } else { util::format_bytes(*done) };
+                        ui.label(widgets::faint(tf!("Скачивание  ·  {size}", "Downloading  ·  {size}")));
                     }
                     DownloadStage::Verifying => {
-                        ui.label(widgets::faint("Проверка файла…"));
+                        ui.label(widgets::faint(t!("Проверка файла…", "Checking the file…")));
                     }
                     DownloadStage::Launching => {
-                        ui.label(widgets::faint("Запуск установщика…"));
+                        ui.label(widgets::faint(t!("Запуск установщика…", "Starting the installer…")));
                     }
                     DownloadStage::Started => {
-                        widgets::notice(ui, glyph::CHECK, theme::GOOD, "Установщик запущен. После установки Kage Replay откроется сам.");
+                        widgets::notice(ui, glyph::CHECK, theme::GOOD, t!("Установщик запущен. После установки Kage Replay откроется сам.", "The installer is running. Kage Replay will open on its own after the installation."));
                     }
                     DownloadStage::Failed(error) => {
-                        widgets::notice(ui, glyph::WARNING, theme::AMBER, &format!("Не удалось обновить: {error}"));
+                        widgets::notice(ui, glyph::WARNING, theme::AMBER, &tf!("Не удалось обновить: {error}", "Could not update: {error}"));
                     }
                 }
             }
             ui.add_space(20.0);
             ui.horizontal(|ui| {
-                if widgets::button_sm(ui, Tone::Light, glyph::DOWNLOAD, if failed { "Повторить" } else { "Скачать и установить" }, !busy).clicked() {
+                if widgets::button_sm(ui, Tone::Light, glyph::DOWNLOAD, if failed { t!("Повторить", "Retry") } else { t!("Скачать и установить", "Download and install") }, !busy).clicked() {
                     action = Some(Action::Install);
                 }
-                if widgets::button_sm(ui, Tone::Ghost, glyph::INFO, if prompt.notes_open { "Скрыть описание" } else { "Что нового" }, true).clicked() {
+                if widgets::button_sm(ui, Tone::Ghost, glyph::INFO, if prompt.notes_open { t!("Скрыть описание", "Hide description") } else { t!("Что нового", "What's new") }, true).clicked() {
                     action = Some(Action::ToggleNotes);
                 }
                 if downloading {
-                    if widgets::button_sm(ui, Tone::Ghost, "", "Отменить", true).clicked() {
+                    if widgets::button_sm(ui, Tone::Ghost, "", t!("Отменить", "Cancel"), true).clicked() {
                         action = Some(Action::Cancel);
                     }
-                } else if widgets::button_sm(ui, Tone::Ghost, "", "Позже", !busy).clicked() {
+                } else if widgets::button_sm(ui, Tone::Ghost, "", t!("Позже", "Later"), !busy).clicked() {
                     action = Some(Action::Later);
                 }
             });
@@ -176,7 +183,7 @@ pub fn show_prompt(app: &mut App, ctx: &egui::Context) {
         Some(Action::Later) => {
             app.update_prompt = None;
             app.remote.command(Command::SnoozeUpdate);
-            app.flash("Напомним через 12 часов", false);
+            app.flash(t!("Напомним через 12 часов", "We will remind you in 12 hours"), false);
         }
         None => {}
     }
@@ -186,42 +193,42 @@ pub fn card(app: &mut App, ui: &mut egui::Ui, status: &DaemonStatus) {
     let state = &status.update;
     let waiting = state.checking || app.update_manual.is_some();
     widgets::card(ui, |ui| {
-        widgets::section(ui, "Программа", "Версии компонентов и обновления. Новые версии проверяются раз в час");
+        widgets::section(ui, t!("Программа", "Program"), t!("Версии компонентов и обновления. Новые версии проверяются раз в час", "Component versions and updates. New versions are checked once an hour"));
         ui.columns(3, |cols| {
-            widgets::stat(&mut cols[0], "Версия приложения", status.version.clone(), theme::INK);
-            widgets::stat(&mut cols[1], "Версия FFmpeg", playback::ffmpeg_version(), theme::INK);
-            widgets::stat(&mut cols[2], "Последнее обновление", stamp(state.updated_at), theme::INK);
+            widgets::stat(&mut cols[0], t!("Версия приложения", "App version"), status.version.clone(), theme::INK);
+            widgets::stat(&mut cols[1], t!("Версия FFmpeg", "FFmpeg version"), playback::ffmpeg_version(), theme::INK);
+            widgets::stat(&mut cols[2], t!("Последнее обновление", "Last updated"), stamp(state.updated_at), theme::INK);
         });
         ui.add_space(14.0);
         if let Some(previous) = &state.updated_from {
-            widgets::key_value(ui, "Предыдущая версия", previous.clone());
+            widgets::key_value(ui, t!("Предыдущая версия", "Previous version"), previous.clone());
         }
         widgets::key_value(
             ui,
-            "Последняя проверка",
+            t!("Последняя проверка", "Last check"),
             if state.checking {
-                "Идёт проверка…".to_string()
+                t!("Идёт проверка…", "Checking…").to_string()
             } else if state.last_check == 0 {
-                "Ещё не проверялось".to_string()
+                t!("Ещё не проверялось", "Not checked yet").to_string()
             } else {
                 stamp(state.last_check)
             },
         );
         let result = match (&state.available, &state.error) {
-            (Some(release), _) => RichText::new(format!("Доступна версия {}", release.version)).color(theme::GOOD),
+            (Some(release), _) => RichText::new(tf!("Доступна версия {}", "Version {} is available", release.version)).color(theme::GOOD),
             (None, Some(error)) => RichText::new(error).color(theme::AMBER),
-            (None, None) if state.last_check > 0 => RichText::new("Последняя версия уже установлена"),
+            (None, None) if state.last_check > 0 => RichText::new(t!("Последняя версия уже установлена", "You already have the latest version")),
             (None, None) => RichText::new("-"),
         };
-        widgets::key_value(ui, "Состояние", result);
+        widgets::key_value(ui, t!("Состояние", "Status"), result);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if widgets::button_sm(ui, Tone::Ghost, glyph::REFRESH, "Проверить наличие обновлений", !waiting).clicked() {
+            if widgets::button_sm(ui, Tone::Ghost, glyph::REFRESH, t!("Проверить наличие обновлений", "Check for updates"), !waiting).clicked() {
                 app.update_manual = Some(state.check_id);
                 app.remote.command(Command::CheckUpdates);
             }
             if let Some(release) = &state.available {
-                if widgets::button_sm(ui, Tone::Light, glyph::DOWNLOAD, &format!("Установить {}", release.version), true).clicked() {
+                if widgets::button_sm(ui, Tone::Light, glyph::DOWNLOAD, &tf!("Установить {}", "Install {}", release.version), true).clicked() {
                     app.update_prompt = None;
                     app.open_update(release.clone());
                 }

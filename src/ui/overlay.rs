@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, RECT};
 
 use super::clips::{recent_videos, RecentVideo};
+use super::passive::{self, PassiveInput};
 use super::theme;
 use super::thumbs::Thumbs;
 use super::widgets::{self, glyph};
@@ -44,6 +45,9 @@ struct Overlay {
     meters: [f32; 2],
     topmost_at: f64,
     thumbs: Thumbs,
+    game: Option<isize>,
+    passive: Option<PassiveInput>,
+    cursor: Option<Pos2>,
 }
 
 pub fn close_existing() -> bool {
@@ -89,7 +93,7 @@ fn set_reveal(hwnd: isize, width: i32, height: i32, visible: i32) {
     }
 }
 
-fn place_window(rect: RECT, scale: f32) -> Option<(isize, i32, i32)> {
+fn place_window(rect: RECT, scale: f32, activate: bool) -> Option<(isize, i32, i32)> {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
     use windows::Win32::UI::WindowsAndMessaging::*;
     let title = WideString::new(TITLE);
@@ -101,8 +105,13 @@ fn place_window(rect: RECT, scale: f32) -> Option<(isize, i32, i32)> {
         let width = (PANEL_WIDTH * scale).round() as i32;
         let height = rect.bottom - rect.top;
         set_reveal(hwnd.0 as isize, width, height, 1);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), rect.left, rect.top, width, height, SWP_SHOWWINDOW);
-        take_focus(hwnd);
+        if !activate {
+            passive::stay_inactive(hwnd);
+        }
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), rect.left, rect.top, width, height, if activate { SWP_SHOWWINDOW } else { SWP_SHOWWINDOW | SWP_NOACTIVATE });
+        if activate {
+            take_focus(hwnd);
+        }
         Some((hwnd.0 as isize, width, height))
     }
 }
@@ -206,6 +215,7 @@ pub fn run() {
     }
     let _mutex = mutex;
     let monitor = foreground_monitor();
+    let game = passive::fullscreen_window();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
@@ -214,6 +224,7 @@ pub fn run() {
             .with_taskbar(false)
             .with_resizable(false)
             .with_visible(false)
+            .with_active(game.is_none())
             .with_inner_size([PANEL_WIDTH, 720.0]),
         vsync: false,
         ..Default::default()
@@ -237,6 +248,9 @@ pub fn run() {
             meters: [0.0; 2],
             topmost_at: 0.0,
             thumbs: Thumbs::new(cc.egui_ctx.clone()),
+            game,
+            passive: None,
+            cursor: None,
         }))
     }));
     if let Err(err) = result {
@@ -253,10 +267,22 @@ enum Action {
 }
 
 impl Overlay {
+    fn release_game(&mut self) {
+        if self.passive.take().is_some() {
+            if let Some((hwnd, _, _)) = self.window {
+                take_focus(HWND(hwnd as *mut _));
+            }
+        }
+    }
+
     fn dispatch(&mut self, ctx: &egui::Context, action: Action) {
+        if util::sandboxed() {
+            return;
+        }
         match action {
             Action::Close => self.begin_close(ctx),
             Action::OpenUi(page) => {
+                self.release_game();
                 if let Ok(exe) = std::env::current_exe() {
                     let mut command = std::process::Command::new(exe);
                     command.arg("--ui");
@@ -268,6 +294,7 @@ impl Overlay {
                 self.begin_close(ctx);
             }
             Action::Play(path) => {
+                self.release_game();
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe).arg("--play").arg(path).spawn();
                 }
@@ -374,9 +401,9 @@ fn spinner(painter: &egui::Painter, center: Pos2, radius: f32, time: f64) {
 fn ago(modified: SystemTime) -> String {
     let seconds = SystemTime::now().duration_since(modified).map(|d| d.as_secs()).unwrap_or(0);
     match seconds {
-        0..60 => "только что".to_string(),
-        60..3600 => format!("{} мин назад", seconds / 60),
-        3600..86400 => format!("{} ч назад", seconds / 3600),
+        0..60 => t!("только что", "just now").to_string(),
+        60..3600 => tf!("{} мин назад", "{} min ago", seconds / 60),
+        3600..86400 => tf!("{} ч назад", "{} h ago", seconds / 3600),
         _ => util::local_stamp(modified),
     }
 }
@@ -404,10 +431,10 @@ fn clip_tile(ui: &mut Ui, frame: Rect, index: usize, tile: &Tile<'_>, thumbs: &m
         Tile::Saving(pending) => {
             let time = ui.input(|i| i.time);
             spinner(&painter, frame.center() - vec2(0.0, 7.0), 11.0, time);
-            painter.text(frame.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, "Сохраняется", small.clone(), theme::INK_2);
+            painter.text(frame.center() + vec2(0.0, 18.0), Align2::CENTER_CENTER, t!("Сохраняется", "Saving"), small.clone(), theme::INK_2);
             widgets::animate_frame(ui.ctx());
-            let title = if pending.recording { "Запись".to_string() } else if pending.label.is_empty() { "Повтор".to_string() } else { pending.label.clone() };
-            let detail = if pending.seconds > 0.0 { format!("{} · только что", util::format_duration(pending.seconds)) } else { "только что".to_string() };
+            let title = if pending.recording { t!("Запись", "Recording").to_string() } else if pending.label.is_empty() { t!("Повтор", "Replay").to_string() } else { pending.label.clone() };
+            let detail = if pending.seconds > 0.0 { tf!("{} · только что", "{} · just now", util::format_duration(pending.seconds)) } else { t!("только что", "just now").to_string() };
             (title, detail)
         }
         Tile::Ready(video) => {
@@ -440,21 +467,22 @@ fn clip_tile(ui: &mut Ui, frame: Rect, index: usize, tile: &Tile<'_>, thumbs: &m
     };
     painter.rect_stroke(frame, Rounding::same(corner), Stroke::new(1.0_f32, widgets::lerp_color(theme::LINE, theme::LINE_3, hover)));
     let clip = painter.with_clip_rect(caption);
-    clip.text(caption.left_top(), Align2::LEFT_TOP, title, FontId::new(12.5, theme::medium()), theme::INK);
+    let mut line = egui::text::LayoutJob::simple_singleline(title, FontId::new(12.5, theme::medium()), theme::INK);
+    line.wrap = egui::text::TextWrapping::truncate_at_width(caption.width());
+    clip.galley(caption.left_top(), ui.fonts(|f| f.layout_job(line)), theme::INK);
     clip.text(caption.left_top() + vec2(0.0, 18.0), Align2::LEFT_TOP, detail, small, theme::INK_3);
-    ready && response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Открыть в плеере").clicked()
+    ready && response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Открыть в плеере", "Open in player")).clicked()
 }
 
-fn audio_row(ui: &mut Ui, rect: Rect, title: &str, level: f32, muted: bool, available: bool) -> bool {
+fn audio_row(ui: &mut Ui, rect: Rect, glyph_code: &str, title: &str, level: f32, muted: bool, available: bool) -> bool {
     let painter = ui.painter().clone();
     widgets::paint_box(&painter, rect, 16.0, theme::white(6), Some(theme::LINE));
     let icon = pos2(rect.left() + 30.0, rect.center().y);
-    let glyph_code = if title.starts_with("Микро") { glyph::MIC } else { glyph::AUDIO };
     painter.circle_filled(icon, 17.0, theme::white(12));
     painter.text(icon, Align2::CENTER_CENTER, glyph_code, FontId::new(15.0, theme::icons()), if muted { theme::INK_4 } else { theme::INK });
     let text_left = rect.left() + 58.0;
     painter.text(pos2(text_left, rect.top() + 18.0), Align2::LEFT_CENTER, title, FontId::new(14.0, theme::medium()), theme::INK);
-    let state = if !available { "Нет источника" } else if muted { "Выключен" } else { "" };
+    let state = if !available { t!("Нет источника", "No source") } else if muted { t!("Выключен", "Off") } else { "" };
     if !state.is_empty() {
         painter.text(pos2(rect.right() - 76.0, rect.top() + 18.0), Align2::RIGHT_CENTER, state, FontId::new(12.0, egui::FontFamily::Proportional), theme::INK_3);
     }
@@ -470,13 +498,21 @@ fn audio_row(ui: &mut Ui, rect: Rect, title: &str, level: f32, muted: bool, avai
     let switch = Rect::from_min_size(pos2(rect.right() - 62.0, rect.center().y - 13.0), vec2(46.0, 26.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(switch));
     let mut on = !muted;
-    available && widgets::toggle(&mut child, &mut on).on_hover_text(if muted { "Включить" } else { "Выключить" }).clicked()
+    available && widgets::toggle(&mut child, &mut on).on_hover_text(if muted { t!("Включить", "Turn on") } else { t!("Выключить", "Turn off") }).clicked()
 }
 
 impl eframe::App for Overlay {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let c = theme::PANEL;
         [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(input) = &self.passive {
+            if let Some(cursor) = input.feed(raw_input, ctx.pixels_per_point()) {
+                self.cursor = Some(cursor);
+            }
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -489,8 +525,15 @@ impl Overlay {
         let now = ctx.input(|i| i.time);
         if !self.placed {
             self.placed = true;
-            match self.monitor.and_then(|(rect, scale)| place_window(rect, scale)) {
+            match self.monitor.and_then(|(rect, scale)| place_window(rect, scale, self.game.is_none())) {
                 Some(window) => {
+                    if self.game.is_some() {
+                        self.passive = PassiveInput::start(window.1, window.2);
+                        if self.passive.is_none() {
+                            self.game = None;
+                            take_focus(HWND(window.0 as *mut _));
+                        }
+                    }
                     self.window = Some(window);
                     self.revealed = 1;
                 }
@@ -503,10 +546,18 @@ impl Overlay {
             if now - self.topmost_at > 0.25 {
                 self.topmost_at = now;
                 keep_on_top(hwnd);
+                if self.passive.is_some() {
+                    passive::stay_inactive(HWND(hwnd as *mut _));
+                }
             }
         }
         let focused = ctx.input(|i| i.focused);
-        if focused {
+        if let Some(input) = &self.passive {
+            let left_game = self.game.is_some_and(|game| !passive::still_in_front(game));
+            if input.escape_pressed() || left_game {
+                self.begin_close(ctx);
+            }
+        } else if focused {
             self.had_focus = true;
         } else if self.had_focus {
             self.begin_close(ctx);
@@ -557,13 +608,13 @@ impl Overlay {
                 let recording = e.map(|e| e.recording.active).unwrap_or(false);
                 let buffer = e.map(|e| e.buffer_active).unwrap_or(false);
                 let (dot, live, line) = if !connected {
-                    (theme::AMBER, false, "Подключение к службе…".to_string())
+                    (theme::AMBER, false, t!("Подключение к службе…", "Connecting to the service…").to_string())
                 } else if recording {
-                    (theme::REC, true, format!("Идёт запись {}", util::format_duration(e.map(|e| e.recording.elapsed_sec).unwrap_or(0.0))))
+                    (theme::REC, true, tf!("Идёт запись {}", "Recording {}", util::format_duration(e.map(|e| e.recording.elapsed_sec).unwrap_or(0.0))))
                 } else if buffer {
-                    (theme::LIVE, true, format!("Буфер {}", util::format_duration(e.map(|e| e.buffered_seconds).unwrap_or(0.0))))
+                    (theme::LIVE, true, tf!("Буфер {}", "Buffer {}", util::format_duration(e.map(|e| e.buffered_seconds).unwrap_or(0.0))))
                 } else {
-                    (theme::INK_4, false, "Захват выключен".to_string())
+                    (theme::INK_4, false, t!("Захват выключен", "Capture is off").to_string())
                 };
                 widgets::paint_status_dot(ui, pos2(logo.right() + 20.0, logo.bottom() - 8.0), dot, live);
                 painter.text(pos2(logo.right() + 34.0, logo.bottom() - 8.0), Align2::LEFT_CENTER, line, FontId::new(13.0, theme::medium()), theme::INK_2);
@@ -585,7 +636,7 @@ impl Overlay {
                 let row_gap = 10.0;
                 let row_rect = |y: f32| Rect::from_min_size(pos2(left, y), vec2(width, row_height));
 
-                let mut y = section_title(ui, logo.bottom() + 30.0, left, "Мгновенный повтор");
+                let mut y = section_title(ui, logo.bottom() + 30.0, left, t!("Мгновенный повтор", "Instant replay"));
                 let switch = Rect::from_min_size(pos2(left, y), vec2(width, 26.0));
                 let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(switch).layout(egui::Layout::left_to_right(egui::Align::Center)));
                 let mut on = buffer;
@@ -593,22 +644,22 @@ impl Overlay {
                     action = Some(Action::Toggle(Command::ToggleBuffer));
                 }
                 bar.add_space(10.0);
-                bar.label(widgets::medium(if buffer { "Буфер включён" } else { "Буфер выключен" }, 14.0).color(theme::INK));
+                bar.label(widgets::medium(if buffer { t!("Буфер включён", "Buffer is on") } else { t!("Буфер выключен", "Buffer is off") }, 14.0).color(theme::INK));
                 y += 26.0 + 14.0;
-                let save_detail = if full > 0 { format!("Последние {}", util::format_duration(full as f64)) } else { String::new() };
+                let save_detail = if full > 0 { tf!("Последние {}", "Last {}", util::format_duration(full as f64)) } else { String::new() };
                 let save_hotkey = hotkey_hint(cfg, HotkeyAction::SaveReplay);
-                if action_row(ui, row_rect(y), "save", Row { glyph: glyph::SAVE, title: "Сохранить повтор", detail: &save_detail, hotkey: &save_hotkey, accent: theme::INK, enabled: connected && buffer }) {
+                if action_row(ui, row_rect(y), "save", Row { glyph: glyph::SAVE, title: t!("Сохранить повтор", "Save replay"), detail: &save_detail, hotkey: &save_hotkey, accent: theme::INK, enabled: connected && buffer }) {
                     action = Some(Action::Toggle(Command::SaveReplay(None)));
                 }
                 y += row_height + row_gap;
-                let short_detail = format!("Последние {short} с");
+                let short_detail = tf!("Последние {short} с", "Last {short} s");
                 let short_hotkey = hotkey_hint(cfg, HotkeyAction::SaveShortReplay);
-                if action_row(ui, row_rect(y), "short", Row { glyph: glyph::REPLAY, title: "Короткий клип", detail: &short_detail, hotkey: &short_hotkey, accent: theme::INK, enabled: connected && buffer }) {
+                if action_row(ui, row_rect(y), "short", Row { glyph: glyph::REPLAY, title: t!("Короткий клип", "Short clip"), detail: &short_detail, hotkey: &short_hotkey, accent: theme::INK, enabled: connected && buffer }) {
                     action = Some(Action::Toggle(Command::SaveReplay(Some(short))));
                 }
                 y += row_height + 26.0;
 
-                y = section_title(ui, y, left, "Последние клипы");
+                y = section_title(ui, y, left, t!("Последние клипы", "Recent clips"));
                 let tiles: Vec<Tile<'_>> = saving.iter().rev().map(Tile::Saving).chain(recent.iter().map(Tile::Ready)).take(RECENT_COUNT).collect();
                 let tile_gap = 10.0;
                 let tile_width = ((width - tile_gap * (RECENT_COUNT - 1) as f32) / RECENT_COUNT as f32).floor();
@@ -616,7 +667,7 @@ impl Overlay {
                 if tiles.is_empty() {
                     let empty = Rect::from_min_size(pos2(left, y), vec2(width, tile_height));
                     widgets::paint_box(&painter, empty, 12.0, theme::white(5), Some(theme::LINE));
-                    painter.text(empty.center(), Align2::CENTER_CENTER, if connected { "Здесь появятся сохранённые клипы" } else { "Нет связи со службой" }, FontId::new(12.5, egui::FontFamily::Proportional), theme::INK_3);
+                    painter.text(empty.center(), Align2::CENTER_CENTER, if connected { t!("Здесь появятся сохранённые клипы", "Saved clips will appear here") } else { t!("Нет связи со службой", "No connection to the service") }, FontId::new(12.5, egui::FontFamily::Proportional), theme::INK_3);
                 }
                 for (index, tile) in tiles.iter().enumerate() {
                     let frame = Rect::from_min_size(pos2(left + index as f32 * (tile_width + tile_gap), y), vec2(tile_width, tile_height));
@@ -628,28 +679,28 @@ impl Overlay {
                 }
                 y += tile_height + 40.0 + 22.0;
 
-                y = section_title(ui, y, left, "Запись");
-                let record_detail = if recording { format!("Идёт {}", util::format_duration(e.map(|e| e.recording.elapsed_sec).unwrap_or(0.0))) } else { "Запись экрана в файл".to_string() };
+                y = section_title(ui, y, left, t!("Запись", "Recording"));
+                let record_detail = if recording { tf!("Идёт {}", "Running {}", util::format_duration(e.map(|e| e.recording.elapsed_sec).unwrap_or(0.0))) } else { t!("Запись экрана в файл", "Record the screen to a file").to_string() };
                 let record_hotkey = hotkey_hint(cfg, HotkeyAction::ToggleRecording);
-                let record_title = if recording { "Остановить запись" } else { "Начать запись" };
+                let record_title = if recording { t!("Остановить запись", "Stop recording") } else { t!("Начать запись", "Start recording") };
                 if action_row(ui, row_rect(y), "record", Row { glyph: if recording { glyph::STOP } else { glyph::RECORD }, title: record_title, detail: &record_detail, hotkey: &record_hotkey, accent: theme::REC, enabled: connected }) {
                     action = Some(Action::Send(Command::ToggleRecording));
                 }
                 y += row_height + row_gap;
                 let shot_hotkey = hotkey_hint(cfg, HotkeyAction::Screenshot);
-                if action_row(ui, row_rect(y), "shot", Row { glyph: glyph::CAMERA, title: "Скриншот", detail: "PNG в исходном разрешении", hotkey: &shot_hotkey, accent: theme::INK, enabled: connected }) {
+                if action_row(ui, row_rect(y), "shot", Row { glyph: glyph::CAMERA, title: t!("Скриншот", "Screenshot"), detail: t!("PNG в исходном разрешении", "PNG at native resolution"), hotkey: &shot_hotkey, accent: theme::INK, enabled: connected }) {
                     action = Some(Action::Send(Command::Screenshot));
                 }
                 y += row_height + 26.0;
 
-                y = section_title(ui, y, left, "Нагрузка");
+                y = section_title(ui, y, left, t!("Нагрузка", "Load"));
                 let video = e.and_then(|e| e.video.first());
                 let process = e.map(|e| &e.process);
                 let peak = process.map(|p| p.cpu_peak).unwrap_or(0.0);
                 let cells = [
-                    (0.42, "Битрейт", video.map(|v| format!("{:.1} Мбит/с", v.bitrate_kbps / 1000.0)), theme::INK),
-                    (0.29, "CPU сейчас", process.map(|p| format!("{:.2} %", p.cpu_now)), theme::INK),
-                    (0.29, "CPU максимум", process.map(|p| format!("{:.2} %", p.cpu_peak)), if peak > 10.0 { theme::AMBER } else { theme::INK }),
+                    (0.42, t!("Битрейт", "Bitrate"), video.map(|v| tf!("{:.1} Мбит/с", "{:.1} Mbps", v.bitrate_kbps / 1000.0)), theme::INK),
+                    (0.29, t!("CPU сейчас", "CPU now"), process.map(|p| format!("{:.2} %", p.cpu_now)), theme::INK),
+                    (0.29, t!("CPU максимум", "CPU peak"), process.map(|p| format!("{:.2} %", p.cpu_peak)), if peak > 10.0 { theme::AMBER } else { theme::INK }),
                 ];
                 let mut x = left;
                 for (share, label, value, color) in cells {
@@ -660,43 +711,80 @@ impl Overlay {
                 }
                 y += 52.0 + 26.0;
 
-                y = section_title(ui, y, left, "Звук");
+                y = section_title(ui, y, left, t!("Звук", "Audio"));
                 let audio_height = 58.0;
                 let muted_system = e.map(|e| e.muted_system).unwrap_or(false);
                 let muted_mic = e.map(|e| e.muted_mic).unwrap_or(false);
-                if audio_row(ui, Rect::from_min_size(pos2(left, y), vec2(width, audio_height)), "Звук системы", self.meters[0], muted_system, connected && !system_names.is_empty()) {
+                if audio_row(ui, Rect::from_min_size(pos2(left, y), vec2(width, audio_height)), glyph::AUDIO, t!("Звук системы", "System audio"), self.meters[0], muted_system, connected && !system_names.is_empty()) {
                     action = Some(Action::Toggle(Command::ToggleMute { mic: false }));
                 }
                 y += audio_height + row_gap;
-                if audio_row(ui, Rect::from_min_size(pos2(left, y), vec2(width, audio_height)), "Микрофон", self.meters[1], muted_mic, connected && !mic_names.is_empty()) {
+                if audio_row(ui, Rect::from_min_size(pos2(left, y), vec2(width, audio_height)), glyph::MIC, t!("Микрофон", "Microphone"), self.meters[1], muted_mic, connected && !mic_names.is_empty()) {
                     action = Some(Action::Toggle(Command::ToggleMute { mic: true }));
                 }
                 y += audio_height + 22.0;
                 if let Some(name) = profile.map(|p| p.name.clone()) {
-                    let game = e.and_then(|e| e.game_detected.clone()).map(|g| format!(" · игра: {g}")).unwrap_or_default();
-                    painter.text(pos2(left, y), Align2::LEFT_TOP, format!("Профиль: {name}{game}"), FontId::new(12.5, egui::FontFamily::Proportional), theme::INK_3);
+                    let game = e.and_then(|e| e.game_detected.clone()).map(|g| tf!(" · игра: {g}", " · game: {g}")).unwrap_or_default();
+                    painter.text(pos2(left, y), Align2::LEFT_TOP, tf!("Профиль: {name}{game}", "Profile: {name}{game}"), FontId::new(12.5, egui::FontFamily::Proportional), theme::INK_3);
                 }
 
                 let bottom = area.bottom() - PAD;
                 let hint = match hotkey_hint(cfg, HotkeyAction::Overlay) {
-                    h if h.is_empty() => "Esc - закрыть".to_string(),
-                    h => format!("Esc или {h} - закрыть"),
+                    h if h.is_empty() => t!("Esc - закрыть", "Esc - close").to_string(),
+                    h => tf!("Esc или {h} - закрыть", "Esc or {h} - close"),
                 };
                 painter.text(pos2(left, bottom), Align2::LEFT_BOTTOM, hint, FontId::new(12.0, egui::FontFamily::Proportional), theme::INK_3);
                 let buttons = Rect::from_min_max(pos2(left, bottom - 64.0), pos2(left + width, bottom - 26.0));
                 let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::left_to_right(egui::Align::Center)));
-                if widgets::ghost_button(&mut bar, glyph::CLIPS, "Клипы").clicked() {
+                if widgets::ghost_button(&mut bar, glyph::CLIPS, t!("Клипы", "Clips")).clicked() {
                     action = Some(Action::OpenUi(Some("clips")));
                 }
-                if widgets::ghost_button(&mut bar, glyph::OPEN, "Открыть Kage Replay").clicked() {
+                if widgets::ghost_button(&mut bar, glyph::OPEN, t!("Открыть Kage Replay", "Open Kage Replay")).clicked() {
                     action = Some(Action::OpenUi(None));
                 }
             });
         });
+        if let Some(cursor) = self.cursor.filter(|_| self.passive.is_some()) {
+            passive::paint_cursor(ctx, cursor);
+        }
         if let Some(action) = action {
             self.dispatch(ctx, action);
         }
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ctx.request_repaint_after(Duration::from_millis(if self.passive.is_some() { 8 } else { 33 }));
+    }
+}
+
+#[cfg(feature = "selftest")]
+pub struct TestOverlay(Overlay);
+
+#[cfg(feature = "selftest")]
+impl TestOverlay {
+    pub fn new(ctx: &egui::Context) -> Self {
+        Self(Overlay {
+            live: Default::default(),
+            monitor: None,
+            window: None,
+            revealed: 0,
+            placed: false,
+            had_focus: false,
+            opened_at: 0.0,
+            closing: None,
+            busy: false,
+            meters: [0.0; 2],
+            topmost_at: 0.0,
+            thumbs: Thumbs::new(ctx.clone()),
+            game: None,
+            passive: None,
+            cursor: None,
+        })
+    }
+
+    pub fn feed(&mut self, status: EngineStatus, config: Option<AppConfig>, connected: bool, levels: Vec<(String, f32)>, saving: Vec<PendingClip>, clips: &std::path::Path) {
+        *self.0.live.lock() = Live { status: Some(status), config, connected, levels, saving, recent: recent_videos(clips, RECENT_COUNT) };
+    }
+
+    pub fn paint(&mut self, ctx: &egui::Context) {
+        self.0.paint(ctx);
     }
 }
 
@@ -726,6 +814,9 @@ pub fn snapshot(out: &std::path::Path, height: f32) -> anyhow::Result<()> {
         meters: [0.0; 2],
         topmost_at: 0.0,
         thumbs: Thumbs::new(ctx.clone()),
+        game: None,
+        passive: None,
+        cursor: None,
     };
     super::snapshot_ui(&ctx, PANEL_WIDTH, height, out, 90, |ctx| overlay.paint(ctx))
 }

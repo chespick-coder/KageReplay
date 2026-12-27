@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::i18n::Language;
 use crate::{http, util};
 
 pub const RELEASES_REPO: &str = "chespick-coder/KageReplay";
@@ -207,7 +208,7 @@ fn run_check(inner: &Arc<Mutex<Inner>>) {
         }
         Err(err) => {
             crate::log_warn!("update check failed: {err:#}");
-            s.last_error = Some(format!("Не удалось проверить: {err}"));
+            s.last_error = Some(tf!("Не удалось проверить: {err}", "Could not check: {err}"));
         }
     }
     s.save();
@@ -231,9 +232,9 @@ fn fetch_latest(repo: &str, etag: &str) -> Result<Fetched> {
     match reply.status {
         304 => return Ok(Fetched::Unchanged),
         404 => return Ok(Fetched::Missing),
-        403 | 429 => bail!("сервер обновлений занят, попробуйте позже"),
+        403 | 429 => bail!(t!("сервер обновлений занят, попробуйте позже", "the update server is busy, try again later")),
         200 => {}
-        code => bail!("сервер обновлений ответил с кодом {code}"),
+        code => bail!(tf!("сервер обновлений ответил с кодом {code}", "the update server responded with code {code}")),
     }
     let json: Value = serde_json::from_slice(&reply.body)?;
     Ok(Fetched::Release(parse_release(&json)?, reply.etag))
@@ -243,7 +244,7 @@ fn parse_release(json: &Value) -> Result<Release> {
     let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     let tag = text(json, "tag_name");
     if version_parts(&tag).is_empty() {
-        bail!("непонятный номер версии «{tag}»");
+        bail!(tf!("непонятный номер версии «{tag}»", "unrecognized version number “{tag}”"));
     }
     let assets = json.get("assets").and_then(Value::as_array).cloned().unwrap_or_default();
     let installer = assets
@@ -253,7 +254,7 @@ fn parse_release(json: &Value) -> Result<Release> {
             name.ends_with(".exe") && name.contains("setup")
         })
         .or_else(|| assets.iter().find(|a| text(a, "name").to_lowercase().ends_with(".exe")))
-        .ok_or_else(|| anyhow!("в версии {tag} нет установщика"))?;
+        .ok_or_else(|| anyhow!(tf!("в версии {tag} нет установщика", "version {tag} has no installer")))?;
     Ok(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         notes: text(json, "body").replace("\r\n", "\n").trim().to_string(),
@@ -312,7 +313,7 @@ impl Download {
 
 fn download_and_launch(release: &Release, stage: &Mutex<DownloadStage>, cancel: &AtomicBool, on_change: &dyn Fn()) -> Result<()> {
     let Some(expected) = &release.sha256 else {
-        bail!("GitHub не прислал контрольную сумму установщика, обновление не установлено");
+        bail!(t!("GitHub не прислал контрольную сумму установщика, обновление не установлено", "GitHub did not provide the installer checksum, the update was not installed"));
     };
     let mut last_report = 0u64;
     let reply = http::get(&release.asset_url, &[], |done, total| {
@@ -324,18 +325,18 @@ fn download_and_launch(release: &Release, stage: &Mutex<DownloadStage>, cancel: 
         !cancel.load(Ordering::SeqCst)
     })?;
     if reply.status != 200 {
-        bail!("сервер обновлений ответил с кодом {}", reply.status);
+        bail!(tf!("сервер обновлений ответил с кодом {}", "the update server responded with code {}", reply.status));
     }
     *stage.lock() = DownloadStage::Verifying;
     on_change();
     if release.asset_size > 0 && reply.body.len() as u64 != release.asset_size {
-        bail!("файл скачался не полностью");
+        bail!(t!("файл скачался не полностью", "the file was not downloaded completely"));
     }
     if &sha256_hex(&reply.body)? != expected {
-        bail!("контрольная сумма не совпала, файл повреждён");
+        bail!(t!("контрольная сумма не совпала, файл повреждён", "the checksum does not match, the file is damaged"));
     }
     if !reply.body.starts_with(b"MZ") {
-        bail!("скачанный файл не похож на установщик");
+        bail!(t!("скачанный файл не похож на установщик", "the downloaded file does not look like an installer"));
     }
     let path = std::env::temp_dir().join(util::sanitize_file_name(&release.asset_name));
     std::fs::write(&path, &reply.body)?;
@@ -349,7 +350,7 @@ fn sha256_hex(data: &[u8]) -> Result<String> {
     let mut digest = [0u8; 32];
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut digest) };
     if status.is_err() {
-        bail!("не удалось проверить файл");
+        bail!(t!("не удалось проверить файл", "could not verify the file"));
     }
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
@@ -362,9 +363,38 @@ fn launch_installer(path: &Path) -> Result<()> {
     let parameters = util::WideString::new("/SILENT /SUPPRESSMSGBOXES /NORESTART /UPDATE=1");
     let result = unsafe { ShellExecuteW(None, w!("open"), file.pcwstr(), parameters.pcwstr(), PCWSTR::null(), SW_SHOWNORMAL) };
     if (result.0 as isize) <= 32 {
-        bail!("установка отменена");
+        bail!(t!("установка отменена", "installation cancelled"));
     }
     Ok(())
+}
+
+fn written_in(text: &str) -> Language {
+    let cyrillic = text.chars().filter(|c| ('\u{0400}'..='\u{04ff}').contains(c)).count();
+    let latin = text.chars().filter(char::is_ascii_alphabetic).count();
+    if cyrillic > latin {
+        Language::Ru
+    } else {
+        Language::En
+    }
+}
+
+pub fn notes_in(language: Language, markdown: &str) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    for line in markdown.lines() {
+        if sections.is_empty() || line.starts_with("# ") {
+            sections.push(String::new());
+        }
+        if let Some(section) = sections.last_mut() {
+            section.push_str(line);
+            section.push('\n');
+        }
+    }
+    let matching: Vec<&str> = sections.iter().filter(|section| !section.trim().is_empty() && written_in(section) == language).map(String::as_str).collect();
+    if matching.is_empty() {
+        markdown.to_string()
+    } else {
+        matching.join("\n")
+    }
 }
 
 pub fn readable_notes(markdown: &str) -> String {
@@ -393,6 +423,17 @@ pub fn readable_notes(markdown: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_follow_the_app_language() {
+        let both = "# Что нового\n\n- **Оверлей** по Alt+Z\n\n# What's new\n\n- **Overlay** on Alt+Z";
+        assert_eq!(notes_in(Language::Ru, both).trim(), "# Что нового\n\n- **Оверлей** по Alt+Z");
+        assert_eq!(notes_in(Language::En, both).trim(), "# What's new\n\n- **Overlay** on Alt+Z");
+        let russian = "# Что нового\n\nЗапись стала надёжнее\n\n# Исправления\n\nМного";
+        assert_eq!(notes_in(Language::Ru, russian).matches("# ").count(), 2);
+        assert_eq!(notes_in(Language::En, russian), russian);
+        assert_eq!(notes_in(Language::En, ""), "");
+    }
 
     #[test]
     fn compares_versions() {

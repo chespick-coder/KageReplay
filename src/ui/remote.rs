@@ -49,6 +49,12 @@ impl Remote {
         Self { state, sender, levels_until }
     }
 
+    #[cfg(feature = "selftest")]
+    pub fn detached() -> (Self, Receiver<Outgoing>) {
+        let (sender, receiver) = unbounded();
+        (Self { state: Default::default(), sender, levels_until: Arc::new(Mutex::new(Instant::now())) }, receiver)
+    }
+
     pub fn want_levels(&self) {
         *self.levels_until.lock() = Instant::now() + Duration::from_millis(400);
     }
@@ -113,7 +119,7 @@ fn poll(client: &mut Client, state: &Arc<Mutex<RemoteState>>, known_revision: &m
         s.fps_history.truncate(status.engine.video.len());
         for (i, v) in status.engine.video.iter().enumerate() {
             let history = &mut s.fps_history[i];
-            history.push_back((v.unique_fps, v.output_fps));
+            history.push_back((v.kept_fps(), v.output_fps));
             while history.len() > 120 {
                 history.pop_front();
             }

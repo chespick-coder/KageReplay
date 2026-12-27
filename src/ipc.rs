@@ -24,7 +24,8 @@ fn pipe_name() -> String {
     unsafe {
         let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session);
     }
-    format!(r"\\.\pipe\KageReplay.v1.{session}")
+    let suffix = if crate::util::sandboxed() { ".test" } else { "" };
+    format!(r"\\.\pipe\KageReplay.v1.{session}{suffix}")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -174,6 +175,12 @@ pub fn serve(handler: impl Fn(Request) -> Response + Send + Sync + Clone + 'stat
     }
 }
 
+#[cfg(feature = "selftest")]
+pub fn send_garbage(bytes: &[u8]) -> std::io::Result<()> {
+    let mut stream = std::fs::OpenOptions::new().read(true).write(true).open(pipe_name())?;
+    stream.write_all(bytes)
+}
+
 pub struct Client {
     stream: File,
 }
@@ -198,7 +205,7 @@ impl Client {
                 Ok(h) => return Ok(Self { stream: unsafe { File::from_raw_handle(h.0) } }),
                 Err(err) => {
                     if std::time::Instant::now() >= deadline {
-                        return Err(anyhow!("служба Kage Replay не отвечает: {err}"));
+                        return Err(anyhow!(tf!("служба Kage Replay не отвечает: {err}", "the Kage Replay service is not responding: {err}")));
                     }
                     if err.code() == ERROR_PIPE_BUSY.to_hresult() {
                         unsafe {
