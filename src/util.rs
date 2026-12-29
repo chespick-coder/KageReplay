@@ -515,19 +515,29 @@ impl Drop for QuitSignal {
     }
 }
 
-pub fn local_stamp(time: std::time::SystemTime) -> String {
+pub fn file_local_time(time: std::time::SystemTime) -> Option<windows::Win32::Foundation::SYSTEMTIME> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let Ok(since) = time.duration_since(std::time::SystemTime::UNIX_EPOCH) else { return String::new() };
+    let since = time.duration_since(std::time::SystemTime::UNIX_EPOCH).ok()?;
     let ticks = since.as_nanos() as u64 / 100 + 116_444_736_000_000_000;
     let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
     unsafe {
         if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
-            return String::new();
+            return None;
         }
     }
+    Some(local)
+}
+
+pub fn day_number(year: u16, month: u16, day: u16) -> i32 {
+    let (year, month, day) = (year as i32 - (month <= 2) as i32, month as i32, day as i32);
+    year * 365 + year / 4 - year / 100 + year / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day
+}
+
+pub fn local_stamp(time: std::time::SystemTime) -> String {
+    let Some(local) = file_local_time(time) else { return String::new() };
     format!("{:02}.{:02}.{} {:02}:{:02}", local.wDay, local.wMonth, local.wYear, local.wHour, local.wMinute)
 }
 

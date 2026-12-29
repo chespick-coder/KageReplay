@@ -62,6 +62,7 @@ struct Track {
     kbps: u32,
 }
 
+const EXPORT_MB: [u32; 7] = [10, 25, 50, 100, 200, 500, 1000];
 const EXPORT_FPS: [u32; 6] = [24, 30, 60, 120, 144, 240];
 
 fn segments_noun(count: usize) -> &'static str {
@@ -900,15 +901,45 @@ impl CutterView {
         }
     }
 
+    fn audio_bytes(&self) -> f64 {
+        let kbps: u32 = self.tracks.iter().filter(|t| t.on).map(|t| t.kbps).sum();
+        self.total() * kbps as f64 * 1000.0 / 8.0
+    }
+
+    fn compressed(&self) -> Option<Option<cut::Target>> {
+        let info = self.info.as_ref()?;
+        let limit = cut::limit_bytes(self.format.max_mb?);
+        if self.full_bytes()? <= limit as f64 * 0.96 {
+            return None;
+        }
+        let source = cut::Target {
+            codec: self.format.codec.unwrap_or(info.video_codec),
+            width: info.width,
+            height: info.height,
+            fps: self.format.fps.map(|f| (f, 1)).unwrap_or(info.frame_rate),
+            kbps: info.video_kbps,
+        };
+        Some(cut::fit_size(limit, self.total(), self.audio_bytes() as u64, source, self.format.fps.is_some()))
+    }
+
     fn export_ready(&self) -> bool {
+        if self.compressed() == Some(None) {
+            return false;
+        }
         self.playback.is_some() && !self.segments.is_empty() && self.total() > 0.0 && !self.name.trim().is_empty() && self.job.is_none()
     }
 
-    fn estimate(&self) -> Option<f64> {
+    fn full_bytes(&self) -> Option<f64> {
         let info = self.info.as_ref()?;
-        let audio: u32 = self.tracks.iter().filter(|t| t.on).map(|t| t.kbps).sum();
-        let bytes = self.total() * (info.video_kbps + audio) as f64 * 1000.0 / 8.0;
+        let bytes = self.total() * info.video_kbps as f64 * 1000.0 / 8.0 + self.audio_bytes();
         (bytes > 0.0).then_some(bytes)
+    }
+
+    fn estimate(&self) -> Option<f64> {
+        match self.compressed() {
+            None => self.full_bytes(),
+            Some(plan) => plan.map(|p| self.total() * p.kbps as f64 * 1000.0 / 8.0 + self.audio_bytes()),
+        }
     }
 
     fn export_dialog(&mut self, ui: &mut Ui, screen: Rect) {
@@ -987,6 +1018,7 @@ impl CutterView {
     }
 
     fn format_controls(&mut self, ui: &mut Ui, width: f32) {
+        let compressed = self.compressed();
         let Some(info) = &self.info else { return };
         let label_width = 150.0;
         let combo = width - label_width;
@@ -1010,12 +1042,19 @@ impl CutterView {
         rates.extend(EXPORT_FPS.iter().filter(|f| (**f as f64 - source_value).abs() > 0.01).map(|f| Some(*f)));
         let fps_options: Vec<(usize, String)> = rates.iter().enumerate().map(|(i, r)| (i, source_mark(fps_label(*r, source_fps), r.is_none()))).collect();
         let mut fps_index = rates.iter().position(|r| *r == self.format.fps).unwrap_or(0);
+        let mut limits: Vec<(Option<u32>, String)> = vec![(None, t!("Без ограничения", "No limit").to_string())];
+        limits.extend(EXPORT_MB.iter().map(|mb| (Some(*mb), tf!("До {mb} МБ", "Up to {mb} MB"))));
+        let mut max_mb = self.format.max_mb;
         let mut changed_container = false;
         let mut changed_codec = false;
         let mut changed_fps = false;
         form_row(ui, width, label_width, t!("Контейнер", "Container"), |ui| changed_container = widgets::combo_sized(ui, "kc_container", &mut container_index, &containers, combo, 34.0, 13.5));
         form_row(ui, width, label_width, t!("Кодек", "Codec"), |ui| changed_codec = widgets::combo_sized(ui, "kc_codec", &mut codec_index, &codec_options, combo, 34.0, 13.5));
         form_row(ui, width, label_width, t!("Частота кадров", "Frame rate"), |ui| changed_fps = widgets::combo_sized(ui, "kc_fps", &mut fps_index, &fps_options, combo, 34.0, 13.5));
+        form_row(ui, width, label_width, t!("Размер файла", "File size"), |ui| {
+            widgets::combo_sized(ui, "kc_size", &mut max_mb, &limits, combo, 34.0, 13.5);
+        });
+        self.format.max_mb = max_mb;
         if changed_container {
             let chosen = Container::ALL[container_index];
             self.format.container = (chosen != source_container).then_some(chosen);
@@ -1032,10 +1071,15 @@ impl CutterView {
         }
         let reencode = self.format.codec.is_some() || self.format.fps.is_some();
         ui.add_space(4.0);
-        let hint = if reencode {
-            t!("Видео будет перекодировано с битрейтом исходника, звук копируется без изменений", "The video will be re-encoded at the source bitrate, the audio is copied unchanged")
+        let hint = if let Some(plan) = compressed {
+            match plan {
+                Some(p) => tf!("Чтобы уложиться в размер, видео будет сжато: {}x{}, {}", "To fit the size, the video will be compressed: {}x{}, {}", p.width, p.height, fps_label(None, p.fps)),
+                None => t!("Такой размер слишком мал для этой длительности. Выберите больше или сократите клип", "This size is too small for this duration. Choose a larger one or shorten the clip").to_string(),
+            }
+        } else if reencode {
+            t!("Видео будет перекодировано с битрейтом исходника, звук копируется без изменений", "The video will be re-encoded at the source bitrate, the audio is copied unchanged").to_string()
         } else {
-            t!("Видео и звук копируются как есть, без перекодирования и потери качества", "Video and audio are copied as is, with no re-encoding and no quality loss")
+            t!("Видео и звук копируются как есть, без перекодирования и потери качества", "Video and audio are copied as is, with no re-encoding and no quality loss").to_string()
         };
         ui.add(egui::Label::new(widgets::faint(hint)).wrap());
     }

@@ -3,7 +3,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 
 use crossbeam_channel::Receiver;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, Rounding, Sense, Shape, Stroke};
@@ -26,8 +27,85 @@ pub enum Filter {
     Backup,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Period {
+    Any,
+    Today,
+    Yesterday,
+    Days(i32),
+    Month(u16, u16),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Day {
+    year: u16,
+    month: u16,
+    number: i32,
+}
+
+impl Day {
+    fn of(time: SystemTime) -> Option<Self> {
+        let local = util::file_local_time(time)?;
+        Some(Self { year: local.wYear, month: local.wMonth, number: util::day_number(local.wYear, local.wMonth, local.wDay) })
+    }
+}
+
+impl Period {
+    fn contains(self, day: Option<Day>, today: Option<Day>) -> bool {
+        if self == Period::Any {
+            return true;
+        }
+        let (Some(day), Some(today)) = (day, today) else { return false };
+        let age = today.number - day.number;
+        match self {
+            Period::Any => true,
+            Period::Today => age == 0,
+            Period::Yesterday => age == 1,
+            Period::Days(count) => (0..count).contains(&age),
+            Period::Month(year, month) => (day.year, day.month) == (year, month),
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Period::Any => t!("За всё время", "Any date").into(),
+            Period::Today => t!("Сегодня", "Today").into(),
+            Period::Yesterday => t!("Вчера", "Yesterday").into(),
+            Period::Days(count) => tf!("Последние {count} дней", "Last {count} days"),
+            Period::Month(year, month) => format!("{} {year}", month_name(month)),
+        }
+    }
+}
+
+fn month_name(month: u16) -> &'static str {
+    match month {
+        1 => t!("Январь", "January"),
+        2 => t!("Февраль", "February"),
+        3 => t!("Март", "March"),
+        4 => t!("Апрель", "April"),
+        5 => t!("Май", "May"),
+        6 => t!("Июнь", "June"),
+        7 => t!("Июль", "July"),
+        8 => t!("Август", "August"),
+        9 => t!("Сентябрь", "September"),
+        10 => t!("Октябрь", "October"),
+        11 => t!("Ноябрь", "November"),
+        _ => t!("Декабрь", "December"),
+    }
+}
+
+fn period_options(items: &[ClipItem], chosen: Period) -> Vec<(Period, String)> {
+    let mut months: BTreeSet<(u16, u16)> = items.iter().filter_map(|c| c.day).map(|d| (d.year, d.month)).collect();
+    if let Period::Month(year, month) = chosen {
+        months.insert((year, month));
+    }
+    let fixed = [Period::Any, Period::Today, Period::Yesterday, Period::Days(7), Period::Days(30)];
+    fixed.into_iter().chain(months.into_iter().rev().take(12).map(|(year, month)| Period::Month(year, month))).map(|p| (p, p.label())).collect()
+}
+
 #[derive(Clone)]
 pub struct ClipItem {
+    pub day: Option<Day>,
     pub path: PathBuf,
     pub name: String,
     pub folder: String,
@@ -44,9 +122,11 @@ pub struct ClipItem {
 pub struct ClipsState {
     pub items: Vec<ClipItem>,
     pub loading: bool,
+    loaded: bool,
     receiver: Option<Receiver<Vec<ClipItem>>>,
     pub filter: Filter,
     pub search: String,
+    pub period: Period,
     last_scan: Option<Instant>,
     seen_activity: Option<u64>,
     scanned_dir: Option<PathBuf>,
@@ -110,6 +190,8 @@ impl Favorites {
 impl ClipsState {
     pub fn show_exports(&mut self) {
         self.filter = Filter::Exports;
+        self.period = Period::Any;
+        self.search.clear();
         self.shown = PAGE_SIZE;
         self.last_scan = None;
     }
@@ -120,9 +202,11 @@ impl Default for ClipsState {
         Self {
             items: Vec::new(),
             loading: false,
+            loaded: false,
             receiver: None,
             filter: Filter::All,
             search: String::new(),
+            period: Period::Any,
             last_scan: None,
             seen_activity: None,
             scanned_dir: None,
@@ -140,6 +224,41 @@ fn written_by_kage(path: &Path) -> bool {
     let mut head = vec![0u8; 64 * 1024];
     let read = file.read(&mut head).unwrap_or(0);
     head[..read].windows(4).any(|w| w == b"Kage")
+}
+
+#[derive(Clone, Copy)]
+struct VideoFacts {
+    modified: SystemTime,
+    size: u64,
+    ours: bool,
+    duration: Option<f64>,
+}
+
+static KNOWN_VIDEOS: LazyLock<Mutex<HashMap<PathBuf, VideoFacts>>> = LazyLock::new(Default::default);
+
+fn known_videos() -> std::sync::MutexGuard<'static, HashMap<PathBuf, VideoFacts>> {
+    KNOWN_VIDEOS.lock().unwrap_or_else(|broken| broken.into_inner())
+}
+
+fn video_facts(path: &Path, modified: SystemTime, size: u64) -> VideoFacts {
+    let known = known_videos().get(path).copied();
+    if let Some(facts) = known.filter(|f| f.modified == modified && f.size == size) {
+        return facts;
+    }
+    let ours = written_by_kage(path);
+    let mkv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    let duration = if !ours {
+        None
+    } else if mkv {
+        crate::engine::mkv::probe_duration(path)
+    } else {
+        probe_duration(path)
+    };
+    let facts = VideoFacts { modified, size, ours, duration };
+    if !ours || duration.is_some() {
+        known_videos().insert(path.to_path_buf(), facts);
+    }
+    facts
 }
 
 fn has_stamp(name: &str) -> bool {
@@ -251,7 +370,13 @@ fn scan(dir: PathBuf) -> Vec<ClipItem> {
             }
             let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let export = export_dirs.iter().any(|folder| path.starts_with(folder));
-            if (!has_stamp(&name) && !export) || (ext != "png" && !written_by_kage(&path)) {
+            if !has_stamp(&name) && !export {
+                continue;
+            }
+            let screenshot = ext == "png";
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let facts = (!screenshot).then(|| video_facts(&path, modified, meta.len()));
+            if facts.is_some_and(|f| !f.ours) {
                 continue;
             }
             let folder = path
@@ -260,14 +385,9 @@ fn scan(dir: PathBuf) -> Vec<ClipItem> {
                 .and_then(|p| p.file_name())
                 .map(|f| f.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let screenshot = ext == "png";
             items.push(ClipItem {
-                duration: match ext.as_str() {
-                    "png" => None,
-                    "mkv" => crate::engine::mkv::probe_duration(&path),
-                    _ => probe_duration(&path),
-                },
+                day: Day::of(modified),
+                duration: facts.and_then(|f| f.duration),
                 recording: !export && (name.starts_with("Запись") || name.starts_with("Recording")),
                 export,
                 backup: backup_dirs.iter().any(|folder| path.starts_with(folder)),
@@ -364,6 +484,8 @@ impl EncodeWideVec for std::ffi::OsStr {
     }
 }
 
+const THUMBS_KEPT: usize = 200;
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     widgets::page_header(ui, t!("Библиотека", "Library"), t!("Клипы", "Clips"), t!("Сохранённые повторы, записи и скриншоты. Нажмите на обложку, чтобы открыть.", "Saved replays, recordings and screenshots. Click a thumbnail to open it."));
     let dir = app.base.as_ref().map(|(c, _)| c.general.output_dir.clone());
@@ -373,6 +495,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if let Ok(items) = rx.try_recv() {
             state.items = items;
             state.loading = false;
+            state.loaded = true;
             state.receiver = None;
         }
     }
@@ -385,6 +508,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         std::thread::spawn(move || {
             let _ = tx.send(scan(scan_dir));
         });
+        state.loaded &= state.scanned_dir.as_ref() == Some(&dir);
         state.receiver = Some(rx);
         state.loading = true;
         state.last_scan = Some(Instant::now());
@@ -416,7 +540,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let clicked = if wide { widgets::ghost_button(ui, glyph::FOLDER, t!("Открыть папку", "Open folder")).clicked() } else { widgets::icon_button(ui, glyph::FOLDER, t!("Открыть папку", "Open folder")).clicked() };
             open_folder |= clicked;
-            if state.loading {
+            if !state.loaded {
                 ui.spinner();
             }
         });
@@ -432,6 +556,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.add_space(14.0);
     let query = state.search.to_lowercase();
+    let (period, today) = (state.period, Day::of(SystemTime::now()));
     let filtered: Vec<ClipItem> = state
         .items
         .iter()
@@ -444,22 +569,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             Filter::Exports => c.export,
             Filter::Backup => c.backup,
         })
+        .filter(|c| period.contains(c.day, today))
         .filter(|c| query.is_empty() || c.name.to_lowercase().contains(&query) || c.folder.to_lowercase().contains(&query))
         .cloned()
         .collect();
     let total: u64 = filtered.iter().map(|c| c.size).sum();
     let count = filtered.len();
     let noun = crate::i18n::counted(count, ["файл", "файла", "файлов"], ["file", "files"]);
-    widgets::caps(ui, &format!("{count} {noun} · {}", util::format_bytes(total)));
+    let periods = period_options(&state.items, period);
+    ui.horizontal(|ui| {
+        widgets::caps(ui, &format!("{count} {noun} · {}", util::format_bytes(total)));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::combo_sized(ui, "clip_period", &mut state.period, &periods, 190.0, 34.0, 13.5) {
+                state.shown = PAGE_SIZE;
+            }
+        });
+    });
     ui.add_space(10.0);
-    if filtered.is_empty() && !state.loading {
-        let favorites = state.filter == Filter::Favorites;
+    if filtered.is_empty() && state.loaded {
+        let narrowed = period != Period::Any || !query.is_empty();
+        let favorites = state.filter == Filter::Favorites && !narrowed;
         widgets::card(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(24.0);
                 ui.label(widgets::icon(if favorites { glyph::STAR } else { glyph::CLIPS }, 36.0).color(theme::INK_3));
                 ui.add_space(6.0);
-                if favorites {
+                if narrowed {
+                    ui.label(widgets::tracked(t!("Ничего не нашлось", "Nothing found"), FontId::new(20.0, theme::bold()), theme::INK, -0.4));
+                    ui.label(widgets::faint(t!("Выберите другую дату или измените поиск", "Choose another date or change the search")));
+                } else if favorites {
                     ui.label(widgets::tracked(t!("В избранном пока пусто", "No favorites yet"), FontId::new(20.0, theme::bold()), theme::INK, -0.4));
                     ui.label(widgets::faint(t!("Нажмите на звёздочку в углу клипа или скриншота, чтобы добавить его сюда", "Click the star in the corner of a clip or screenshot to add it here")));
                 } else {
@@ -517,7 +655,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     }
-    app.thumbs.retain(&keep);
+    if app.thumbs.len() > THUMBS_KEPT {
+        app.thumbs.retain(&keep);
+    }
     if let Some(path) = open {
         let is_image = path.extension().map(|e| e.eq_ignore_ascii_case("png")).unwrap_or(false);
         if is_image {
@@ -745,4 +885,39 @@ fn tile(ui: &mut egui::Ui, clip: &ClipItem, texture: Option<&egui::TextureHandle
         action = TileAction::Open;
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn day(year: u16, month: u16, day: u16) -> Option<Day> {
+        Some(Day { year, month, number: util::day_number(year, month, day) })
+    }
+
+    #[test]
+    fn periods_cross_months_and_years() {
+        let today = day(2027, 1, 1);
+        assert!(Period::Yesterday.contains(day(2026, 12, 31), today));
+        assert!(Period::Days(7).contains(day(2026, 12, 26), today));
+        assert!(!Period::Days(7).contains(day(2026, 12, 25), today));
+        assert!(Period::Month(2026, 12).contains(day(2026, 12, 1), today));
+        assert!(!Period::Today.contains(day(2027, 1, 2), today));
+        assert!(Period::Yesterday.contains(day(2028, 2, 29), day(2028, 3, 1)));
+        assert!(Period::Yesterday.contains(day(2027, 2, 28), day(2027, 3, 1)));
+        assert!(Period::Any.contains(None, today));
+    }
+
+    #[test]
+    fn unchanged_videos_are_not_read_again() {
+        let path = std::env::temp_dir().join(format!("kage-facts-{}.mkv", std::process::id()));
+        std::fs::write(&path, b"nothing").unwrap();
+        let time = SystemTime::now();
+        assert!(!video_facts(&path, time, 7).ours);
+        std::fs::remove_file(&path).unwrap();
+        known_videos().get_mut(&path).unwrap().ours = true;
+        assert!(video_facts(&path, time, 7).ours);
+        assert!(!video_facts(&path, time, 8).ours);
+        known_videos().remove(&path);
+    }
 }

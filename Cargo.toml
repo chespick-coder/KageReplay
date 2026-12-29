@@ -1,6 +1,6 @@
 [package]
 name = "kage-replay"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 description = "Kage Replay - background screen recording and instant replays"
 build = "build.rs"

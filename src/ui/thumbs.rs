@@ -58,6 +58,10 @@ impl Thumbs {
         self.textures.remove(path);
     }
 
+    pub fn len(&self) -> usize {
+        self.textures.len()
+    }
+
     pub fn retain(&mut self, keep: &HashSet<PathBuf>) {
         self.textures.retain(|p, _| keep.contains(p));
     }

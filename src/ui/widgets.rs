@@ -247,6 +247,8 @@ pub fn begin_frame(ctx: &egui::Context, page_epoch: f64) {
     ctx.data_mut(|d| d.insert_temp(Id::new("kage_page_epoch"), page_epoch));
 }
 
+const PAGE_FADE_FROM: f32 = 0.5;
+
 pub fn page_fade(ctx: &egui::Context) -> f32 {
     let now = ctx.input(|i| i.time);
     let epoch = ctx.data(|d| d.get_temp::<f64>(Id::new("kage_page_epoch")).unwrap_or(0.0));
@@ -255,7 +257,7 @@ pub fn page_fade(ctx: &egui::Context) -> f32 {
     if t < 1.0 {
         animate_frame(ctx);
     }
-    ease_in_out(t)
+    PAGE_FADE_FROM + (1.0 - PAGE_FADE_FROM) * ease_in_out(t)
 }
 
 fn reset_rows(ctx: &egui::Context) {
